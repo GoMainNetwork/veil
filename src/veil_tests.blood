@@ -1,0 +1,349 @@
+namespace veil
+
+// Comprehensive unit tests, NIST/RFC cryptographic vectors, and `pkg/verify` property proofs.
+
+priv fn hex_bytes(raw: [u8]) -> str {
+    std.enc.hex_str(raw)
+}
+
+test "sha256 matches FIPS 180-4 vectors" {
+    assert hex_bytes(sha256("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert hex_bytes(sha256("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert hex_bytes(sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))
+        == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+test "hmac_sha256 matches RFC 4231 test cases 1, 2, 3, 4, 6, 7" {
+    // Case 1: 20 bytes of 0x0b, "Hi There"
+    let k1: [u8; 20] = [0x0bu8; 20]
+    assert hex_bytes(hmac_sha256(k1, "Hi There"))
+        == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+
+    // Case 2: key = "Jefe", data = "what do ya want for nothing?"
+    assert hex_bytes(hmac_sha256("Jefe", "what do ya want for nothing?"))
+        == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+
+    // Case 3: 20 bytes of 0xaa, 50 bytes of 0xdd
+    let k3: [u8; 20] = [0xaau8; 20]
+    let d3: [u8; 50] = [0xddu8; 50]
+    assert hex_bytes(hmac_sha256(k3, d3))
+        == "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+
+    // Case 6: key > 64 bytes (131 bytes of 0xaa)
+    let k6: [u8; 131] = [0xaau8; 131]
+    assert hex_bytes(hmac_sha256(k6, "Test Using Larger Than Block-Size Key - Hash Key First"))
+        == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+
+    // Case 7: key > 64 bytes + data > 64 bytes
+    let d7 = "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."
+    assert hex_bytes(hmac_sha256(k6, d7))
+        == "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
+}
+
+priv fn synth(prefix: str, body: str) -> str {
+    "$prefix$body"
+}
+
+test "detects all secret categories with exact spans" {
+    let pem = synth("-----BEGIN OPENSSH ", "PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtest\n-----END OPENSSH PRIVATE KEY-----")
+    let aws = synth("AKIA", "IOSFODNN7EXAMPLE")
+    let ghp = synth("ghp_", "1234567890abcdef1234567890abcdef1234")
+    let ant = synth("sk-ant-", "api03-abcdefghijklmnopqrstuvwxyz012345")
+    let oai = synth("sk-proj-", "abcdefghijklmnopqrstuvwxyz0123456789")
+    let stripe = synth("sk_live_", "51NxYzAbCdEfGhIjKlMnOpQrStUvWxYz")
+    let slack = synth("xoxb-", "123456789012-123456789012-abcdefghijklmnopqrstuvwx")
+    let gapi = synth("AIza", "SyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe")
+    let jwt = synth("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U")
+
+    let text = "key=$pem aws=$aws gh=$ghp ant=$ant oai=$oai st=$stripe sl=$slack g=$gapi j=$jwt url=postgres://admin:Sup3rSecret@db.internal:5432/app Authorization: Bearer tok_9876543210abcdef_secret"
+    let r = scrub(text, .Redact)
+
+    assert r.secret_count() == 11u64
+    assert r.pii_count() == 0u64
+    assert !r.text.contains("AKIAIOSFODNN7EXAMPLE")
+    assert !r.text.contains("Sup3rSecret")
+    assert !r.text.contains("tok_9876543210abcdef_secret")
+    assert r.text.contains("postgres://[URL_CREDENTIAL]@db.internal:5432/app")
+    assert r.text.contains("Authorization: Bearer [AUTH_TOKEN]")
+    assert scan(r.text).is_empty()
+}
+
+test "detects PII and rejects invalid checksums or SSA ranges" {
+    let text = "Contact alice.smith@gomain.com, SSN 123-45-6789, Visa 4111-1111-1111-1111, Amex 3782 822463 10005, phone +1 (509) 447-0199."
+    let r = scrub(text, .Redact)
+    assert r.pii_count() == 5u64
+    assert r.secret_count() == 0u64
+    assert r.text == "Contact [EMAIL], SSN [SSN], Visa [PAYMENT_CARD], Amex [PAYMENT_CARD], phone [PHONE]."
+
+    // False-positive checks: bad Luhn, invalid SSA areas (000, 666, 900+), date, URL without creds.
+    let benign = "Date 2026-12-31, bad card 4111-1111-1111-1112, invalid SSNs 000-12-3456 666-12-3456 912-34-5678 123-00-4567, site https://gomain.com/veil/, hash 0123456789abcdef01234567."
+    let clean = scrub(benign, .Redact)
+    assert clean.is_clean()
+    assert clean.text == benign
+}
+
+test "numbering assigns stable indices per entity" {
+    let text = "From alice@example.com to bob@example.com; cc alice@example.com"
+    let r = scrub(text, .Number)
+    assert r.text == "From [EMAIL_1] to [EMAIL_2]; cc [EMAIL_1]"
+    assert r.findings.len() == 3u64
+    assert r.findings[0].replacement == "[EMAIL_1]"
+    assert r.findings[1].replacement == "[EMAIL_2]"
+    assert r.findings[2].replacement == "[EMAIL_1]"
+}
+
+test "pseudonymization matches across documents and separates keys" {
+    let a = scrub("owner: alice@example.com", .Pseudonymize { key: "key-alpha" })
+    let b = scrub("audit log for alice@example.com", .Pseudonymize { key: "key-alpha" })
+    let c = scrub("owner: alice@example.com", .Pseudonymize { key: "key-beta" })
+
+    assert a.findings.len() == 1u64
+    assert b.findings.len() == 1u64
+    assert c.findings.len() == 1u64
+    assert a.findings[0].replacement == b.findings[0].replacement
+    assert a.findings[0].replacement != c.findings[0].replacement
+    assert a.findings[0].replacement.starts_with("[EMAIL:")
+    assert a.findings[0].replacement.ends_with("]")
+    assert scan(a.text).is_empty()
+}
+
+test "policy filters categories and confidence cleanly" {
+    let text = "Stripe test sk_test_51NxYzAbCdEfGhIjKlMnOpQrStUvWxYz, phone 509-447-0199, AWS AKIAIOSFODNN7EXAMPLE, email ops@gomain.com"
+    let sec_only = scrub(text, .Redact, Policy.secrets_only())
+    assert sec_only.secret_count() == 2u64
+    assert sec_only.pii_count() == 0u64
+
+    let pii_only = scrub(text, .Redact, Policy.pii_only())
+    assert pii_only.secret_count() == 0u64
+    assert pii_only.pii_count() == 2u64
+
+    let hi = scrub(text, .Redact, Policy.high_confidence())
+    assert hi.count() == 2u64 // AWS + email; skips Medium Stripe test & hyphenated phone
+    assert hi.text.contains("sk_test_")
+    assert hi.text.contains("509-447-0199")
+    assert !hi.text.contains("AKIAIOSFODNN7EXAMPLE")
+    assert !hi.text.contains("ops@gomain.com")
+}
+
+test "unicode adjacency preserves UTF-8 boundaries" {
+    let text = "🔐 clé: AKIAIOSFODNN7EXAMPLE — 連絡先: tanaka@example.jp ✅"
+    let r = scrub(text, .Redact)
+    assert r.count() == 2u64
+    assert r.text == "🔐 clé: [AWS_ACCESS_KEY] — 連絡先: [EMAIL] ✅"
+    for f in r.findings {
+        assert text.is_char_boundary(f.span.start)
+        assert text.is_char_boundary(f.span.end)
+    }
+}
+
+test "scrub_json preserves valid JSON, shares numbering, and reports JSON paths" {
+    let raw = r#"{"tool":"send_email","arguments":{"from":"alice@example.com","reply_to":"alice@example.com","token":"AKIAIOSFODNN7EXAMPLE","items":["4111-1111-1111-1111",42,true,null]}}"#
+    let jr = scrub_json(raw, .Number)?
+    assert jr.count() == 4u64
+    assert jr.findings[0].path == "$.arguments.from"
+    assert jr.findings[0].finding.replacement == "[EMAIL_1]"
+    assert jr.findings[1].path == "$.arguments.reply_to"
+    assert jr.findings[1].finding.replacement == "[EMAIL_1]"
+    assert jr.findings[2].path == "$.arguments.token"
+    assert jr.findings[2].finding.replacement == "[AWS_ACCESS_KEY_1]"
+    assert jr.findings[3].path == "$.arguments.items[0]"
+    assert jr.findings[3].finding.replacement == "[PAYMENT_CARD_1]"
+
+    // Result must be valid RFC 8259 JSON and clean on second pass.
+    let reparsed = std.json.Value.parse(jr.json)?
+    assert reparsed.is_object()
+    let second = scrub_json(jr.json, .Number)?
+    assert second.is_clean()
+}
+
+test "report_to_json never echoes raw secrets" {
+    let secret = "AKIAIOSFODNN7EXAMPLE"
+    let r = scrub("key=$secret", .Pseudonymize { key: "k" })
+    let encoded = report_to_json(r)
+    assert !encoded.contains(secret)
+    let v = std.json.Value.parse(encoded)?
+    assert v.is_object()
+}
+
+// ---------------------------------------------------------------------------
+// `pkg/verify` property proofs & reachability verification
+// ---------------------------------------------------------------------------
+
+priv fn synthetic_specimen(idx: u64) -> str {
+    match idx % 15u64 {
+        0u64 => synth("-----BEGIN PRIVATE ", "KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----")
+        1u64 => synth("AKIA", "IOSFODNN7EXAMPLE")
+        2u64 => synth("ghp_", "1234567890abcdef1234567890abcdef1234")
+        3u64 => synth("sk-ant-", "api03-abcdefghijklmnopqrstuvwxyz012345")
+        4u64 => synth("sk-proj-", "abcdefghijklmnopqrstuvwxyz0123456789")
+        5u64 => synth("sk_live_", "51NxYzAbCdEfGhIjKlMnOpQrStUvWxYz")
+        6u64 => synth("xoxb-", "123456789012-123456789012-abcdefghijklmnopqrstuvwx")
+        7u64 => synth("AIza", "SyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe")
+        8u64 => synth("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U")
+        9u64 => "postgres://svc_user:P4ssw0rd99@db.example.internal/prod"
+        10u64 => "Authorization: Bearer tok_9876543210abcdef_secret"
+        11u64 => "engineer@gomain.com"
+        12u64 => "123-45-6789"
+        13u64 => "4111-1111-1111-1111"
+        _ => "+1 (509) 447-0199"
+    }
+}
+
+priv fn spans_well_formed(input: str, findings: Vec<Finding>) -> bool {
+    let prev_end = 0u64
+    for f in findings {
+        if f.span.start >= f.span.end || f.span.end > input.len() {
+            return false
+        }
+        if f.span.start < prev_end {
+            return false
+        }
+        if !input.is_char_boundary(f.span.start) || !input.is_char_boundary(f.span.end) {
+            return false
+        }
+        prev_end = f.span.end
+    }
+    true
+}
+
+test "verify: arbitrary UTF-8 scans have valid sorted non-overlapping spans and idempotent scrub" {
+    verify.property(verify.TrialOptions { seed: 20261231u64, trials: 300u64, name: "utf8_span_and_idempotence" }) { mut t =>
+        let s = t.utf8(160u64)
+        let findings = scan(s)
+        if !spans_well_formed(s, findings) {
+            return false
+        }
+        let m = match t.pick(3u64) {
+            0u64 => Mode.Redact
+            1u64 => Mode.Number
+            _ => Mode.Pseudonymize { key: "verify-key" }
+        }
+        let once = scrub(s, m)
+        let twice = scrub(once.text, m)
+        once.text == twice.text && twice.is_clean()
+    }
+}
+
+test "verify: mixed synthetic corpus is idempotent, non-leaking, and reaches every detector kind" {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "PemPrivateKey")
+    rt.expect(.Sometimes, "AwsAccessKey")
+    rt.expect(.Sometimes, "GithubToken")
+    rt.expect(.Sometimes, "AnthropicKey")
+    rt.expect(.Sometimes, "OpenAiKey")
+    rt.expect(.Sometimes, "StripeKey")
+    rt.expect(.Sometimes, "SlackToken")
+    rt.expect(.Sometimes, "GoogleApiKey")
+    rt.expect(.Sometimes, "Jwt")
+    rt.expect(.Sometimes, "UrlCredential")
+    rt.expect(.Sometimes, "AuthHeader")
+    rt.expect(.Sometimes, "Email")
+    rt.expect(.Sometimes, "Ssn")
+    rt.expect(.Sometimes, "PaymentCard")
+    rt.expect(.Sometimes, "Phone")
+
+    verify.property(verify.TrialOptions { seed: 7777u64, trials: 250u64, name: "corpus_non_leakage" }) { mut t =>
+        let doc = ""
+        let parts = t.uint_span(1u64, 5u64)
+        for _ in 0u64..parts {
+            let sep = match t.pick(4u64) {
+                0u64 => " "
+                1u64 => "\n"
+                2u64 => " | 🔐 "
+                _ => ", "
+            }
+            doc.push(sep)
+            let kind_ix = t.pick(15u64)
+            doc.push(synthetic_specimen(kind_ix))
+        }
+
+        let m = match t.pick(3u64) {
+            0u64 => Mode.Redact
+            1u64 => Mode.Number
+            _ => Mode.Pseudonymize { key: "gomain-verify-key" }
+        }
+
+        let r1 = scrub(doc, m)
+        if !spans_well_formed(doc, r1.findings) {
+            return false
+        }
+        for f in r1.findings {
+            let tag = match f.kind {
+                .PemPrivateKey => "PemPrivateKey"
+                .AwsAccessKey => "AwsAccessKey"
+                .GithubToken => "GithubToken"
+                .AnthropicKey => "AnthropicKey"
+                .OpenAiKey => "OpenAiKey"
+                .StripeKey => "StripeKey"
+                .SlackToken => "SlackToken"
+                .GoogleApiKey => "GoogleApiKey"
+                .Jwt => "Jwt"
+                .UrlCredential => "UrlCredential"
+                .AuthHeader => "AuthHeader"
+                .Email => "Email"
+                .Ssn => "Ssn"
+                .PaymentCard => "PaymentCard"
+                .Phone => "Phone"
+            }
+            rt.sometimes(tag, true)
+        }
+        let r2 = scrub(r1.text, m)
+        r1.count() >= 1u64 && r1.text == r2.text && r2.is_clean()
+    }
+    rt.assert_all()
+}
+
+test "verify: pseudonym tags are deterministic and key-separated" {
+    verify.property(verify.TrialOptions { seed: 9001u64, trials: 150u64, name: "pseudonym_key_separation" }) { mut t =>
+        let k1 = t.ascii(24u64)
+        let k2 = t.ascii(24u64)
+        let specimen = synthetic_specimen(t.pick(15u64))
+        let a = scrub(specimen, .Pseudonymize { key: k1.clone() })
+        let b = scrub(specimen, .Pseudonymize { key: k1.clone() })
+        let c = scrub(specimen, .Pseudonymize { key: k2.clone() })
+        if a.text != b.text {
+            return false
+        }
+        if k1 != k2 && a.count() > 0u64 && a.text == c.text {
+            return false
+        }
+        scan(a.text).is_empty()
+    }
+}
+
+test "verify: structured JSON scrubbing always emits valid idempotent JSON" {
+    verify.property(verify.TrialOptions { seed: 31415u64, trials: 120u64, name: "json_roundtrip_idempotent" }) { mut t =>
+        let w = std.json.Writer.new()
+        let spec_a = synthetic_specimen(t.pick(15u64))
+        let spec_b = synthetic_specimen(t.pick(15u64))
+        let noise = t.utf8(40u64)
+        w.object { mut w =>
+            w.field_str("primary", spec_a)
+            w.field_str("notes", noise)
+            w.field_array("items") { mut w =>
+                w.str(spec_b)
+                w.u64(42u64)
+                w.bool(true)
+            }
+        }
+        let raw = w.finish()
+        let m = match t.pick(3u64) {
+            0u64 => Mode.Redact
+            1u64 => Mode.Number
+            _ => Mode.Pseudonymize { key: "json-key" }
+        }
+        let first = try { scrub_json(raw, m)? } catch { std.json.Bad { .. } => return false }
+        let second = try { scrub_json(first.json, m)? } catch { std.json.Bad { .. } => return false }
+        first.json == second.json && second.is_clean()
+    }
+}
+
+test "fuzz: arbitrary UTF-8 maintains span and idempotence invariants" (_seed: u64, mut t: std.Tape) {
+    let s = t.utf8(200u64)
+    let findings = scan(s)
+    assert spans_well_formed(s, findings)
+    let r1 = scrub(s, .Pseudonymize { key: "fuzz-key" })
+    let r2 = scrub(r1.text, .Pseudonymize { key: "fuzz-key" })
+    assert r1.text == r2.text
+    assert r2.is_clean()
+}

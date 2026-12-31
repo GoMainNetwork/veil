@@ -1,0 +1,4 @@
+build/
+.blood/
+*.wasm
+.DS_Store

@@ -1,0 +1,23 @@
+namespace veil.cli
+
+test "CLI redacts a file in MemFs and returns exit 2 with --fail-on-findings" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.write_text("/sample.txt", "AWS=AKIAIOSFODNN7EXAMPLE email=ops@gomain.com")?
+        let code = run_cli(["redact", "--fail-on-findings", "/sample.txt"])
+        assert code == 2u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out == "AWS=[AWS_ACCESS_KEY] email=[EMAIL]"
+    }
+}
+
+test "CLI pseudo mode reads VEIL_KEY from Env.Test" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.set("VEIL_KEY", "test-secret-key")
+        std.sys.write_text("/doc.json", r#"{"email":"alice@gomain.com"}"#)?
+        let code = run_cli(["pseudo", "--json", "/doc.json"])
+        assert code == 0u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("[EMAIL:")
+        assert !out.contains("alice@gomain.com")
+    }
+}

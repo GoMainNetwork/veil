@@ -1,0 +1,87 @@
+namespace veil.mcp
+
+test "scrub_tool_result cleans text, structuredContent, embedded resources, and _meta" {
+    let structured = mcp.JsonValue.parse(r#"{"aws":"AKIAIOSFODNN7EXAMPLE","user":"alice@gomain.com"}"#)?
+    let meta = mcp.JsonObject.parse(r#"{"auth":"Authorization: Bearer tok_9876543210abcdef_secret"}"#)?
+    let gh = "ghp_"
+    let gh_tok = "${gh}1234567890abcdef1234567890abcdef1234"
+    let res = mcp.Tool.Result {
+        content: [
+            mcp.Content.Text { text: "Deployed with $gh_tok" },
+            mcp.Content.Resource {
+                resource: mcp.Resource.Contents.Text {
+                    uri: "postgres://admin:S3cretPass@db.internal/app",
+                    text: "Customer SSN 123-45-6789",
+                },
+            },
+        ],
+        structured: .Some(structured),
+        status: .Ok,
+        meta: .Some(meta),
+    }
+
+    let report = scrub_tool_result(move res, .Redact)
+    assert report.count() == 6u64
+    assert !report.is_clean()
+
+    if report.result.content[0] is .Text { text } {
+        assert text == "Deployed with [GITHUB_TOKEN]"
+    } else {
+        assert false
+    }
+    if report.result.content[1] is .Resource { resource } {
+        if resource is .Text { uri, text, .. } {
+            assert uri == "postgres://[URL_CREDENTIAL]@db.internal/app"
+            assert text == "Customer SSN [SSN]"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if report.result.structured is .Some(sv) {
+        assert !sv.as_str().contains("AKIAIOSFODNN7EXAMPLE")
+        assert !sv.as_str().contains("alice@gomain.com")
+    } else {
+        assert false
+    }
+    if report.result.meta is .Some(mv) {
+        assert !mv.as_str().contains("tok_9876543210abcdef_secret")
+    } else {
+        assert false
+    }
+}
+
+test "scrub_json_object cleans MCP tool call arguments" {
+    let args = mcp.JsonObject.parse(r#"{"query":"find 4111-1111-1111-1111","email":"ops@gomain.com"}"#)?
+    let (cleaned, findings) = scrub_json_object(move args, .Pseudonymize { key: "mcp-test-key" })
+    assert findings.len() == 2u64
+    assert !cleaned.as_str().contains("4111-1111-1111-1111")
+    assert !cleaned.as_str().contains("ops@gomain.com")
+    assert cleaned.as_str().contains("[PAYMENT_CARD:")
+    assert cleaned.as_str().contains("[EMAIL:")
+}
+
+test "scrub_prompt_result cleans description and messages" {
+    let pr = mcp.Prompt.Result {
+        description: .Some("Support handoff for alice@gomain.com"),
+        messages: [
+            mcp.Prompt.Message {
+                role: .User,
+                content: mcp.Content.Text { text: "Call me at +1 (509) 447-0199" },
+            },
+        ],
+    }
+    let out = scrub_prompt_result(move pr, .Redact)
+    assert out.count() == 2u64
+    if out.result.description is .Some(d) {
+        assert d == "Support handoff for [EMAIL]"
+    } else {
+        assert false
+    }
+    if out.result.messages[0].content is .Text { text } {
+        assert text == "Call me at [PHONE]"
+    } else {
+        assert false
+    }
+}

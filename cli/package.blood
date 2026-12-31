@@ -1,0 +1,9 @@
+Package {
+    name: "veil.cli"
+    version: "0.1.0"
+    entry: "veil.cli.main"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [
+        Dep { name: "veil" }
+    ]
+}

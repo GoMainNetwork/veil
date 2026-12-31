@@ -1,0 +1,259 @@
+namespace veil.mcp
+
+// Provably-pure (`caps: []`) secret and PII scrubbing for Blood's first-party `pkg/mcp` types.
+// Scrubs tool results, structured JSON content, embedded resources, resource links, prompt
+// messages, and JSON-RPC tool arguments before they cross an LLM or network boundary.
+
+/// Result of scrubbing an `mcp.Tool.Result`.
+@derive(Eq, Show)
+pub struct ToolResultReport {
+    pub result: mcp.Tool.Result
+    pub findings: Vec<veil.JsonFinding>
+}
+
+pub fn ToolResultReport.is_clean(r: ToolResultReport) -> bool {
+    r.findings.is_empty()
+}
+
+pub fn ToolResultReport.count(r: ToolResultReport) -> u64 {
+    r.findings.len()
+}
+
+/// Result of scrubbing an `mcp.Prompt.Result`.
+@derive(Eq, Show)
+pub struct PromptResultReport {
+    pub result: mcp.Prompt.Result
+    pub findings: Vec<veil.JsonFinding>
+}
+
+pub fn PromptResultReport.is_clean(r: PromptResultReport) -> bool {
+    r.findings.is_empty()
+}
+
+pub fn PromptResultReport.count(r: PromptResultReport) -> u64 {
+    r.findings.len()
+}
+
+priv fn push_findings(mut dst: Vec<veil.JsonFinding>, prefix: str, move src: Vec<veil.Finding>) {
+    for f in move src {
+        dst.push(veil.JsonFinding { path: prefix.clone(), finding: move f })
+    }
+}
+
+priv fn push_json_findings(mut dst: Vec<veil.JsonFinding>, prefix: str, move src: Vec<veil.JsonFinding>) {
+    for jf in move src {
+        let p = if jf.path.starts_with("$") {
+            let tail: view str = jf.path[1u64..jf.path.len()]
+            "$prefix$tail"
+        } else {
+            "$prefix.${jf.path}"
+        }
+        dst.push(veil.JsonFinding { path: move p, finding: jf.finding })
+    }
+}
+
+priv fn scrub_opt_str(
+    move s: Option<str>,
+    path: str,
+    mode: veil.Mode,
+    policy: veil.Policy,
+    mut findings: Vec<veil.JsonFinding>,
+) -> Option<str> {
+    match move s {
+        .None => .None
+        .Some(text) => {
+            let r = veil.scrub(text, mode, policy)
+            push_findings(mut findings, path, move r.findings)
+            .Some(r.text)
+        }
+    }
+}
+
+priv fn scrub_json_obj_at(
+    move obj: mcp.JsonObject,
+    path: str,
+    mode: veil.Mode,
+    policy: veil.Policy,
+    mut findings: Vec<veil.JsonFinding>,
+) -> mcp.JsonObject {
+    let raw = obj.as_str().to_owned()
+    let scrubbed = try { veil.scrub_json(raw, mode, policy)? } catch { std.json.Bad { .. } => return obj }
+    let reparsed = try { mcp.JsonObject.parse(scrubbed.json)? } catch { mcp.Error { .. } => return obj }
+    push_json_findings(mut findings, path, move scrubbed.findings)
+    reparsed
+}
+
+priv fn scrub_json_val_at(
+    move val: mcp.JsonValue,
+    path: str,
+    mode: veil.Mode,
+    policy: veil.Policy,
+    mut findings: Vec<veil.JsonFinding>,
+) -> mcp.JsonValue {
+    let raw = val.as_str().to_owned()
+    let scrubbed = try { veil.scrub_json(raw, mode, policy)? } catch { std.json.Bad { .. } => return val }
+    let reparsed = try { mcp.JsonValue.parse(scrubbed.json)? } catch { mcp.Error { .. } => return val }
+    push_json_findings(mut findings, path, move scrubbed.findings)
+    reparsed
+}
+
+priv fn scrub_opt_meta(
+    move meta: Option<mcp.JsonObject>,
+    path: str,
+    mode: veil.Mode,
+    policy: veil.Policy,
+    mut findings: Vec<veil.JsonFinding>,
+) -> Option<mcp.JsonObject> {
+    match move meta {
+        .None => .None
+        .Some(obj) => .Some(scrub_json_obj_at(move obj, path, mode, policy, mut findings))
+    }
+}
+
+priv fn scrub_resource_at(
+    move res: mcp.Resource.Contents,
+    path: str,
+    mode: veil.Mode,
+    policy: veil.Policy,
+    mut findings: Vec<veil.JsonFinding>,
+) -> mcp.Resource.Contents {
+    match move res {
+        .Text { uri, mime_type, text, meta } => {
+            let ur = veil.scrub(uri, mode, policy)
+            push_findings(mut findings, "$path.uri", move ur.findings)
+            let tr = veil.scrub(text, mode, policy)
+            push_findings(mut findings, "$path.text", move tr.findings)
+            let clean_meta = scrub_opt_meta(move meta, "$path._meta", mode, policy, mut findings)
+            mcp.Resource.Contents.Text {
+                uri: ur.text,
+                mime_type,
+                text: tr.text,
+                meta: clean_meta,
+            }
+        }
+        .Blob { uri, mime_type, blob_base64, meta } => {
+            let ur = veil.scrub(uri, mode, policy)
+            push_findings(mut findings, "$path.uri", move ur.findings)
+            let clean_meta = scrub_opt_meta(move meta, "$path._meta", mode, policy, mut findings)
+            mcp.Resource.Contents.Blob {
+                uri: ur.text,
+                mime_type,
+                blob_base64,
+                meta: clean_meta,
+            }
+        }
+    }
+}
+
+priv fn scrub_content_at(
+    move c: mcp.Content,
+    path: str,
+    mode: veil.Mode,
+    policy: veil.Policy,
+    mut findings: Vec<veil.JsonFinding>,
+) -> mcp.Content {
+    match move c {
+        .Text { text } => {
+            let r = veil.scrub(text, mode, policy)
+            push_findings(mut findings, "$path.text", move r.findings)
+            mcp.Content.Text { text: r.text }
+        }
+        .Image { data_base64, mime_type } => mcp.Content.Image { data_base64, mime_type }
+        .Audio { data_base64, mime_type } => mcp.Content.Audio { data_base64, mime_type }
+        .Resource { resource } => {
+            let clean = scrub_resource_at(move resource, "$path.resource", mode, policy, mut findings)
+            mcp.Content.Resource { resource: clean }
+        }
+        .ResourceLink { uri, name, description, mime_type } => {
+            let ur = veil.scrub(uri, mode, policy)
+            push_findings(mut findings, "$path.uri", move ur.findings)
+            let nr = veil.scrub(name, mode, policy)
+            push_findings(mut findings, "$path.name", move nr.findings)
+            let dr = scrub_opt_str(move description, "$path.description", mode, policy, mut findings)
+            mcp.Content.ResourceLink {
+                uri: ur.text,
+                name: nr.text,
+                description: dr,
+                mime_type,
+            }
+        }
+    }
+}
+
+/// Scrubs a single `mcp.Content` block.
+pub fn scrub_content(
+    move c: mcp.Content,
+    mode: veil.Mode = .Redact,
+    policy: veil.Policy = veil.Policy.all(),
+) -> (mcp.Content, Vec<veil.JsonFinding>) {
+    let findings: Vec<veil.JsonFinding> = []
+    let cleaned = scrub_content_at(move c, "$", mode, policy, mut findings)
+    (cleaned, findings)
+}
+
+/// Scrubs an `mcp.Tool.Result`: every content block, `structured` JSON content, and `_meta`.
+pub fn scrub_tool_result(
+    move r: mcp.Tool.Result,
+    mode: veil.Mode = .Redact,
+    policy: veil.Policy = veil.Policy.all(),
+) -> ToolResultReport {
+    let findings: Vec<veil.JsonFinding> = []
+    let out_blocks: Vec<mcp.Content> = Vec.with_capacity<mcp.Content>(r.content.len())
+    let idx = 0u64
+    for block in move r.content {
+        let block_path = "$.content["
+        std.text.push_u64(mut block_path, idx)
+        block_path.push("]")
+        out_blocks.push(scrub_content_at(move block, block_path, mode, policy, mut findings))
+        idx = idx + 1u64
+    }
+    let clean_structured: Option<mcp.JsonValue> = match move r.structured {
+        .None => .None
+        .Some(v) => .Some(scrub_json_val_at(move v, "$.structuredContent", mode, policy, mut findings))
+    }
+    let clean_meta = scrub_opt_meta(move r.meta, "$._meta", mode, policy, mut findings)
+    ToolResultReport {
+        result: mcp.Tool.Result {
+            content: out_blocks,
+            structured: clean_structured,
+            status: r.status,
+            meta: clean_meta,
+        },
+        findings,
+    }
+}
+
+/// Scrubs an `mcp.Prompt.Result`: description and every prompt message's content block.
+pub fn scrub_prompt_result(
+    move r: mcp.Prompt.Result,
+    mode: veil.Mode = .Redact,
+    policy: veil.Policy = veil.Policy.all(),
+) -> PromptResultReport {
+    let findings: Vec<veil.JsonFinding> = []
+    let clean_desc = scrub_opt_str(move r.description, "$.description", mode, policy, mut findings)
+    let out_msgs: Vec<mcp.Prompt.Message> = Vec.with_capacity<mcp.Prompt.Message>(r.messages.len())
+    let idx = 0u64
+    for msg in move r.messages {
+        let msg_path = "$.messages["
+        std.text.push_u64(mut msg_path, idx)
+        msg_path.push("].content")
+        let clean_c = scrub_content_at(move msg.content, msg_path, mode, policy, mut findings)
+        out_msgs.push(mcp.Prompt.Message { role: msg.role, content: clean_c })
+        idx = idx + 1u64
+    }
+    PromptResultReport {
+        result: mcp.Prompt.Result { description: clean_desc, messages: out_msgs },
+        findings,
+    }
+}
+
+/// Scrubs an `mcp.JsonObject` (such as `tools/call` arguments) without breaking JSON syntax.
+pub fn scrub_json_object(
+    move obj: mcp.JsonObject,
+    mode: veil.Mode = .Redact,
+    policy: veil.Policy = veil.Policy.all(),
+) -> (mcp.JsonObject, Vec<veil.JsonFinding>) {
+    let findings: Vec<veil.JsonFinding> = []
+    let cleaned = scrub_json_obj_at(move obj, "$", mode, policy, mut findings)
+    (cleaned, findings)
+}

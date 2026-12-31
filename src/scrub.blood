@@ -1,0 +1,168 @@
+namespace veil
+
+// Document scrubbing (Redact / Number / Pseudonymize) and structured JSON scrubbing.
+// Preserves UTF-8 boundaries, shares entity numbering across structured JSON documents,
+// and never leaks raw secret values into findings or reasons.
+
+priv struct NumberState {
+    next_by_kind: std.Map<Kind, u64>
+    assigned: std.Map<str, str>
+}
+
+priv fn NumberState.new() -> NumberState {
+    NumberState {
+        next_by_kind: std.Map.new<Kind, u64>(),
+        assigned: std.Map.new<str, str>(),
+    }
+}
+
+priv fn NumberState.label_for(mut s: NumberState, kind: Kind, raw: str) -> str {
+    let label = kind.label()
+    let lookup_key = "$label\0$raw"
+    if s.assigned.get_view(lookup_key) is .Some(existing) {
+        return existing.to_owned()
+    }
+    let next_n = (s.next_by_kind.get_view(kind) ?? 0u64) + 1u64
+    s.next_by_kind.insert(kind, next_n)
+    let token = "[$label"
+    token.push("_")
+    std.text.push_u64(mut token, next_n)
+    token.push("]")
+    s.assigned.insert(move lookup_key, token.clone())
+    token
+}
+
+priv fn replacement_for(mode: Mode, kind: Kind, raw: str, mut state: NumberState) -> str {
+    let label = kind.label()
+    match mode {
+        .Redact => "[$label]"
+        .Number => state.label_for(kind, raw)
+        .Pseudonymize { key } => {
+            let tag = pseudonym_tag(key, label, raw)
+            "[$label:$tag]"
+        }
+    }
+}
+
+priv fn scrub_with_state(input: str, mode: Mode, policy: Policy, mut state: NumberState) -> Report {
+    let findings = scan(input, policy)
+    if findings.is_empty() {
+        return Report { text: input.clone(), findings }
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len() + findings.len() * 16u64)
+    let cursor = 0u64
+    let stamped: Vec<Finding> = Vec.with_capacity<Finding>(findings.len())
+    for f in move findings {
+        if f.span.start > cursor {
+            out.push_bytes(input[cursor..f.span.start])
+        }
+        let raw: view str = input[f.span.start..f.span.end]
+        let repl = replacement_for(mode, f.kind, raw.to_owned(), mut state)
+        out.push_str(repl)
+        cursor = f.span.end
+        stamped.push(Finding {
+            span: f.span,
+            kind: f.kind,
+            category: f.category,
+            confidence: f.confidence,
+            rule: f.rule,
+            reason: f.reason,
+            replacement: move repl,
+        })
+    }
+    if cursor < input.len() {
+        out.push_bytes(input[cursor..input.len()])
+    }
+    // Every finding span lands on ASCII bytes inside valid UTF-8 `input`, and every replacement
+    // is pure ASCII, so `out` is guaranteed valid UTF-8.
+    let text = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => input.clone() }
+    Report { text, findings: stamped }
+}
+
+/// Scans and scrubs UTF-8 text using `mode` and `policy`.
+/// Provably pure (`caps: []`, zero I/O, zero clock, zero unsafe).
+pub fn scrub(input: str, mode: Mode = .Redact, policy: Policy = Policy.all()) -> Report {
+    let state = NumberState.new()
+    scrub_with_state(input, mode, policy, mut state)
+}
+
+priv fn scrub_value(
+    move val: std.json.Value,
+    path: str,
+    mode: Mode,
+    policy: Policy,
+    mut state: NumberState,
+    mut all_findings: Vec<JsonFinding>,
+) -> std.json.Value {
+    match move val {
+        .Null => .Null
+        .Bool { value } => .Bool { value }
+        .Number { value } => .Number { value }
+        .Str { value } => {
+            let report = scrub_with_state(value, mode, policy, mut state)
+            for f in move report.findings {
+                all_findings.push(JsonFinding { path: path.clone(), finding: move f })
+            }
+            .Str { value: report.text }
+        }
+        .List { items } => {
+            let item_vec = Vec { items: move items }
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(item_vec.len())
+            let idx = 0u64
+            for item in move item_vec {
+                let child_path = "$path["
+                std.text.push_u64(mut child_path, idx)
+                child_path.push("]")
+                out.push(scrub_value(move item, child_path, mode, policy, mut state, mut all_findings))
+                idx = idx + 1u64
+            }
+            .List { items: out.items }
+        }
+        .Object { keys, values } => {
+            let key_vec = Vec { items: move keys }
+            let val_vec = Vec { items: move values }
+            let n = val_vec.len()
+            let out_vals: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(n)
+            let out_keys: Vec<str> = Vec.with_capacity<str>(n)
+            let i = 0u64
+            for k in move key_vec {
+                out_keys.push(move k)
+            }
+            for v in move val_vec {
+                let cleaned_v = if i < out_keys.len() {
+                    let child_path = "$path.${out_keys[i]}"
+                    scrub_value(move v, child_path, mode, policy, mut state, mut all_findings)
+                } else {
+                    scrub_value(move v, path, mode, policy, mut state, mut all_findings)
+                }
+                out_vals.push(move cleaned_v)
+                i = i + 1u64
+            }
+            .Object { keys: out_keys.items, values: out_vals.items }
+        }
+    }
+}
+
+/// Scrubs all string leaves inside a `std.json.Value` without altering JSON keys or structure.
+/// Entity numbering (`.Number`) is shared across the entire JSON document.
+pub fn scrub_json_value(
+    move value: std.json.Value,
+    mode: Mode = .Redact,
+    policy: Policy = Policy.all(),
+) -> (std.json.Value, Vec<JsonFinding>) {
+    let state = NumberState.new()
+    let findings: Vec<JsonFinding> = []
+    let cleaned = scrub_value(move value, "$", mode, policy, mut state, mut findings)
+    (cleaned, findings)
+}
+
+/// Parses RFC 8259 JSON, scrubs every string leaf, and returns valid JSON plus JSON-path findings.
+pub fn scrub_json(
+    raw_json: str,
+    mode: Mode = .Redact,
+    policy: Policy = Policy.all(),
+) -> JsonReport fails { std.json.Bad } {
+    let parsed = std.json.Value.parse(raw_json)?
+    let (cleaned, findings) = scrub_json_value(move parsed, mode, policy)
+    JsonReport { json: cleaned.encode(), findings }
+}

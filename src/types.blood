@@ -1,0 +1,246 @@
+namespace veil
+
+/// High-level classification of a finding.
+@derive(Copy, Eq, Ord, Show, std.Hash)
+pub enum Category {
+    Secret
+    Pii
+}
+
+/// Stated confidence for a finding. High-confidence rules require strong structure or checksum
+/// validation (such as PEM headers, provider key prefixes, JWT structure, or Luhn + IIN checks).
+@derive(Copy, Eq, Ord, Show, std.Hash)
+pub enum Confidence {
+    High
+    Medium
+}
+
+/// Specific detector kind.
+@derive(Copy, Eq, Ord, Show, std.Hash)
+pub enum Kind {
+    PemPrivateKey
+    AwsAccessKey
+    GithubToken
+    AnthropicKey
+    OpenAiKey
+    StripeKey
+    SlackToken
+    GoogleApiKey
+    Jwt
+    UrlCredential
+    AuthHeader
+    Email
+    Ssn
+    PaymentCard
+    Phone
+}
+
+pub fn Kind.category(k: Kind) -> Category {
+    match k {
+        .Email | .Ssn | .PaymentCard | .Phone => .Pii
+        .PemPrivateKey
+        | .AwsAccessKey
+        | .GithubToken
+        | .AnthropicKey
+        | .OpenAiKey
+        | .StripeKey
+        | .SlackToken
+        | .GoogleApiKey
+        | .Jwt
+        | .UrlCredential
+        | .AuthHeader => .Secret
+    }
+}
+
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .PemPrivateKey => "PEM_PRIVATE_KEY"
+        .AwsAccessKey => "AWS_ACCESS_KEY"
+        .GithubToken => "GITHUB_TOKEN"
+        .AnthropicKey => "ANTHROPIC_KEY"
+        .OpenAiKey => "OPENAI_KEY"
+        .StripeKey => "STRIPE_KEY"
+        .SlackToken => "SLACK_TOKEN"
+        .GoogleApiKey => "GOOGLE_API_KEY"
+        .Jwt => "JWT"
+        .UrlCredential => "URL_CREDENTIAL"
+        .AuthHeader => "AUTH_TOKEN"
+        .Email => "EMAIL"
+        .Ssn => "SSN"
+        .PaymentCard => "PAYMENT_CARD"
+        .Phone => "PHONE"
+    }
+}
+
+pub fn Kind.rule(k: Kind) -> str {
+    match k {
+        .PemPrivateKey => "secret.pem_private_key"
+        .AwsAccessKey => "secret.aws_access_key"
+        .GithubToken => "secret.github_token"
+        .AnthropicKey => "secret.anthropic_key"
+        .OpenAiKey => "secret.openai_key"
+        .StripeKey => "secret.stripe_key"
+        .SlackToken => "secret.slack_token"
+        .GoogleApiKey => "secret.google_api_key"
+        .Jwt => "secret.jwt"
+        .UrlCredential => "secret.url_credential"
+        .AuthHeader => "secret.auth_header"
+        .Email => "pii.email"
+        .Ssn => "pii.ssn"
+        .PaymentCard => "pii.card_luhn"
+        .Phone => "pii.phone"
+    }
+}
+
+pub fn Category.as_str(c: Category) -> str {
+    match c {
+        .Secret => "secret"
+        .Pii => "pii"
+    }
+}
+
+pub fn Confidence.as_str(c: Confidence) -> str {
+    match c {
+        .High => "high"
+        .Medium => "medium"
+    }
+}
+
+/// Half-open UTF-8 byte range `[start, end)` in the original input.
+@derive(Copy, Eq, Ord, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn Span.len(s: Span) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0u64 }
+}
+
+/// One evidence-bearing finding. Never copies or echoes the raw secret value.
+@derive(Eq, Show)
+pub struct Finding {
+    pub span: Span
+    pub kind: Kind
+    pub category: Category
+    pub confidence: Confidence
+    pub rule: str
+    pub reason: str
+    pub replacement: str = ""
+}
+
+/// One finding produced while scrubbing structured JSON, carrying its JSON path.
+@derive(Eq, Show)
+pub struct JsonFinding {
+    pub path: str
+    pub finding: Finding
+}
+
+/// How detected spans are replaced in the output text.
+@derive(Eq, Show)
+pub enum Mode {
+    /// Replace with `[KIND]`.
+    Redact
+    /// Replace with `[KIND_1]`, `[KIND_2]`, ...; identical raw values get the same number per call.
+    Number
+    /// Replace with `[KIND:<12-hex>]` using domain-separated keyed HMAC-SHA256.
+    Pseudonymize { key: str }
+}
+
+/// Controls which detectors run and the minimum confidence kept.
+@derive(Copy, Eq, Show)
+pub struct Policy {
+    pub secrets: bool = true
+    pub pii: bool = true
+    pub min_confidence: Confidence = .Medium
+}
+
+pub fn Policy.all() -> Policy {
+    Policy { secrets: true, pii: true, min_confidence: .Medium }
+}
+
+pub fn Policy.secrets_only() -> Policy {
+    Policy { secrets: true, pii: false, min_confidence: .Medium }
+}
+
+pub fn Policy.pii_only() -> Policy {
+    Policy { secrets: false, pii: true, min_confidence: .Medium }
+}
+
+pub fn Policy.high_confidence() -> Policy {
+    Policy { secrets: true, pii: true, min_confidence: .High }
+}
+
+pub fn Policy.with_secrets(p: Policy, enabled: bool) -> Policy {
+    Policy { secrets: enabled, ..p }
+}
+
+pub fn Policy.with_pii(p: Policy, enabled: bool) -> Policy {
+    Policy { pii: enabled, ..p }
+}
+
+pub fn Policy.with_min_confidence(p: Policy, level: Confidence) -> Policy {
+    Policy { min_confidence: level, ..p }
+}
+
+pub fn Policy.allows(p: Policy, category: Category, confidence: Confidence) -> bool {
+    let cat_ok = match category {
+        .Secret => p.secrets
+        .Pii => p.pii
+    }
+    let conf_ok = match p.min_confidence {
+        .Medium => true
+        .High => confidence is .High
+    }
+    cat_ok && conf_ok
+}
+
+/// Output of scrubbing plain text.
+@derive(Eq, Show)
+pub struct Report {
+    pub text: str
+    pub findings: Vec<Finding>
+}
+
+pub fn Report.is_clean(r: Report) -> bool {
+    r.findings.is_empty()
+}
+
+pub fn Report.count(r: Report) -> u64 {
+    r.findings.len()
+}
+
+pub fn Report.secret_count(r: Report) -> u64 {
+    let n = 0u64
+    for f in r.findings {
+        if f.category is .Secret {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+pub fn Report.pii_count(r: Report) -> u64 {
+    let n = 0u64
+    for f in r.findings {
+        if f.category is .Pii {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+/// Output of scrubbing structured JSON.
+@derive(Eq, Show)
+pub struct JsonReport {
+    pub json: str
+    pub findings: Vec<JsonFinding>
+}
+
+pub fn JsonReport.is_clean(r: JsonReport) -> bool {
+    r.findings.is_empty()
+}
+
+pub fn JsonReport.count(r: JsonReport) -> u64 {
+    r.findings.len()
+}

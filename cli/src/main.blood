@@ -1,0 +1,236 @@
+namespace veil.cli
+
+// Native command-line interface for `veil`.
+// Only this leaf package declares `.Fs`, `.Stdio`, and `.Env` capabilities; the `veil` core
+// remains strictly `caps: []`.
+
+priv struct Options {
+    mode_name: str = "redact"
+    key: Option<str> = .None
+    json_input: bool = false
+    report_json: bool = false
+    scan_only: bool = false
+    fail_on_findings: bool = false
+    policy: veil.Policy = veil.Policy.all()
+    file: Option<str> = .None
+    show_help: bool = false
+    show_version: bool = false
+}
+
+priv fn usage() -> str {
+    "veil ${veil.version()} — provably-pure secret & PII redactor (GoMain EV, Inc.)\n\nUSAGE:\n  veil [scan|redact|number|pseudo] [OPTIONS] [FILE]\n\nOPTIONS:\n  --mode redact|number|pseudo   Replacement mode (default: redact)\n  --key SECRET                  HMAC-SHA256 key for pseudo mode (or VEIL_KEY env var)\n  --json                        Parse input as JSON and scrub string leaves\n  --report-json                 Emit full evidence report as JSON\n  --secrets-only                Detect secrets only\n  --pii-only                    Detect PII only\n  --high-confidence             Keep only high-confidence findings\n  --fail-on-findings            Exit with code 2 when any finding is detected\n  -V, --version                 Print version\n  -h, --help                    Print this help\n"
+}
+
+priv fn parse_args(args: Vec<str>) -> Result<Options, str> {
+    let opts = Options {}
+    let i = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i].clone()
+        if i == 0u64 && (a == "scan" || a == "redact" || a == "number" || a == "pseudo") {
+            if a == "scan" {
+                opts.scan_only = true
+            } else {
+                opts.mode_name = a
+            }
+        } else if a == "-h" || a == "--help" {
+            opts.show_help = true
+        } else if a == "-V" || a == "--version" {
+            opts.show_version = true
+        } else if a == "--json" {
+            opts.json_input = true
+        } else if a == "--report-json" {
+            opts.report_json = true
+        } else if a == "--secrets-only" {
+            opts.policy = opts.policy.with_secrets(true).with_pii(false)
+        } else if a == "--pii-only" {
+            opts.policy = opts.policy.with_secrets(false).with_pii(true)
+        } else if a == "--high-confidence" {
+            opts.policy = opts.policy.with_min_confidence(.High)
+        } else if a == "--fail-on-findings" {
+            opts.fail_on_findings = true
+        } else if a == "--mode" {
+            if i + 1u64 >= n {
+                return .Err("missing value for --mode")
+            }
+            i = i + 1u64
+            opts.mode_name = args[i].clone()
+        } else if a == "--key" {
+            if i + 1u64 >= n {
+                return .Err("missing value for --key")
+            }
+            i = i + 1u64
+            opts.key = .Some(args[i].clone())
+        } else if a.starts_with("-") && a != "-" {
+            return .Err("unknown option: $a")
+        } else {
+            if opts.file is .Some(_) {
+                return .Err("unexpected extra operand: $a")
+            }
+            if a != "-" {
+                opts.file = .Some(a)
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(opts)
+}
+
+priv fn resolve_mode(opts: Options) -> Result<veil.Mode, str> needs { std.sys.Env } {
+    if opts.mode_name == "redact" {
+        return .Ok(.Redact)
+    }
+    if opts.mode_name == "number" {
+        return .Ok(.Number)
+    }
+    if opts.mode_name == "pseudo" || opts.mode_name == "pseudonymize" {
+        let key = match opts.key {
+            .Some(k) => k.clone()
+            .None => match std.sys.Env.var("VEIL_KEY") {
+                .Some(k) => k
+                .None => return .Err("pseudo mode requires --key SECRET or VEIL_KEY")
+            }
+        }
+        if key.is_empty() {
+            return .Err("HMAC-SHA256 pseudonymization key must not be empty")
+        }
+        return .Ok(.Pseudonymize { key })
+    }
+    .Err("unsupported mode '${opts.mode_name}' (expected redact, number, or pseudo)")
+}
+
+priv fn format_scan_lines(findings: Vec<veil.Finding>) -> str {
+    let out = ""
+    for f in findings {
+        out.push(f.confidence.as_str())
+        out.push("\t")
+        out.push(f.rule)
+        out.push("\t")
+        std.text.push_u64(mut out, f.span.start)
+        out.push("..")
+        std.text.push_u64(mut out, f.span.end)
+        out.push("\t")
+        out.push(f.reason)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn format_json_scan_lines(findings: Vec<veil.JsonFinding>) -> str {
+    let out = ""
+    for jf in findings {
+        out.push(jf.finding.confidence.as_str())
+        out.push("\t")
+        out.push(jf.finding.rule)
+        out.push("\t")
+        out.push(jf.path)
+        out.push("\t")
+        out.push(jf.finding.reason)
+        out.push("\n")
+    }
+    out
+}
+
+/// Core CLI execution separated from `main` so tests can wire `MemFs`, `Env.Test`, and `Stdio.Capture`.
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let opts = match parse_args(args) {
+        .Ok(o) => o
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("veil: $msg")
+            return 1u8
+        }
+    }
+    if opts.show_help {
+        let _ = try { std.sys.Stdio.write_out(usage())? } catch { std.sys.IoError { .. } => return 1u8 }
+        return 0u8
+    }
+    if opts.show_version {
+        let line = "veil ${veil.version()}\n"
+        let _ = try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => return 1u8 }
+        return 0u8
+    }
+
+    let mode = match resolve_mode(opts) {
+        .Ok(m) => m
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("veil: $msg")
+            return 1u8
+        }
+    }
+
+    let input = match opts.file {
+        .Some(path) => {
+            try { std.sys.Fs.read_text(path)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("veil: failed to read '$path'")
+                    return 1u8
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("veil: '$path' is not valid UTF-8")
+                    return 1u8
+                }
+            }
+        }
+        .None => {
+            let raw = try { std.sys.Stdio.read_all_bytes(32u64 * 1024u64 * 1024u64)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("veil: failed to read stdin")
+                    return 1u8
+                }
+            }
+            try { std.bytes.Bytes.into_str(move raw)? } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("veil: stdin is not valid UTF-8")
+                    return 1u8
+                }
+            }
+        }
+    }
+
+    let count = 0u64
+    let out_text = if opts.json_input {
+        let jr = try { veil.scrub_json(input, mode, opts.policy)? } catch {
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("veil: input is not valid JSON")
+                return 1u8
+            }
+        }
+        count = jr.count()
+        if opts.report_json {
+            let s = veil.json_report_to_json(jr)
+            s.push("\n")
+            s
+        } else if opts.scan_only {
+            format_json_scan_lines(jr.findings)
+        } else {
+            let s = jr.json
+            s.push("\n")
+            s
+        }
+    } else {
+        let r = veil.scrub(input, mode, opts.policy)
+        count = r.count()
+        if opts.report_json {
+            let s = veil.report_to_json(r)
+            s.push("\n")
+            s
+        } else if opts.scan_only {
+            format_scan_lines(r.findings)
+        } else {
+            r.text
+        }
+    }
+
+    let _ = try { std.sys.Stdio.write_out(out_text)? } catch { std.sys.IoError { .. } => return 1u8 }
+    if opts.fail_on_findings && count > 0u64 {
+        2u8
+    } else {
+        0u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}

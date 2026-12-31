@@ -1,0 +1,785 @@
+namespace veil
+
+// Deterministic, linear-time, byte-accurate secret and PII detectors.
+// Zero regex engine, zero backtracking (ReDoS-proof), zero `std.Unsafe`, `caps: []`.
+
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn is_upper(b: u8) -> bool { b >= 65u8 && b <= 90u8 }
+priv fn is_lower(b: u8) -> bool { b >= 97u8 && b <= 122u8 }
+priv fn is_alpha(b: u8) -> bool { is_upper(b) || is_lower(b) }
+priv fn is_alnum(b: u8) -> bool { is_alpha(b) || is_digit(b) }
+priv fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if is_upper(b) { b + 32u8 } else { b }
+}
+
+priv fn is_word_char(b: u8) -> bool { is_alnum(b) || b == 95u8 } // '_'
+priv fn is_token_char(b: u8) -> bool {
+    is_alnum(b) || b == 95u8 || b == 45u8 // '_' '-'
+}
+priv fn is_b64url_char(b: u8) -> bool {
+    is_alnum(b) || b == 45u8 || b == 95u8 // '-' '_'
+}
+priv fn is_auth_token_char(b: u8) -> bool {
+    is_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8 || b == 43u8 || b == 47u8 || b == 61u8 || b == 126u8
+}
+priv fn is_email_local_char(b: u8) -> bool {
+    is_alnum(b) || b == 46u8 || b == 95u8 || b == 37u8 || b == 43u8 || b == 45u8
+}
+priv fn is_url_user_char(b: u8) -> bool {
+    is_alnum(b) || b == 46u8 || b == 95u8 || b == 45u8 || b == 126u8 || b == 37u8 || b == 43u8
+}
+priv fn is_url_pass_char(b: u8) -> bool {
+    // Printable ASCII excluding whitespace, '@', '/', '?', '#', '[', ']', '"', '\'', '<', '>', '\\', '`'
+    b > 32u8 && b < 127u8
+        && b != 64u8 && b != 47u8 && b != 63u8 && b != 35u8
+        && b != 91u8 && b != 93u8 && b != 34u8 && b != 39u8
+        && b != 60u8 && b != 62u8 && b != 92u8 && b != 96u8
+}
+priv fn is_host_char(b: u8) -> bool {
+    is_alnum(b) || b == 45u8 || b == 46u8
+}
+
+priv fn match_lit(d: [u8], at: u64, lit: [u8]) -> bool {
+    let n = lit.len()
+    if at + n > d.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if d[at + i] != lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_lit_ci(d: [u8], at: u64, lit_lower: [u8]) -> bool {
+    let n = lit_lower.len()
+    if at + n > d.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if to_lower_ascii(d[at + i]) != lit_lower[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn left_word_ok(d: [u8], at: u64) -> bool {
+    if at == 0u64 { true } else { !is_word_char(d[at - 1u64]) }
+}
+
+priv fn left_token_ok(d: [u8], at: u64) -> bool {
+    if at == 0u64 { true } else { !is_token_char(d[at - 1u64]) }
+}
+
+priv fn right_word_ok(d: [u8], end: u64) -> bool {
+    if end >= d.len() { true } else { !is_word_char(d[end]) }
+}
+
+priv fn push_finding(
+    mut out: Vec<Finding>,
+    policy: Policy,
+    start: u64,
+    end: u64,
+    kind: Kind,
+    confidence: Confidence,
+    reason: str,
+) {
+    if end <= start {
+        return
+    }
+    let cat = kind.category()
+    if !policy.allows(cat, confidence) {
+        return
+    }
+    out.push(Finding {
+        span: Span { start, end },
+        kind,
+        category: cat,
+        confidence,
+        rule: kind.rule(),
+        reason: reason.clone(),
+        replacement: "",
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Secret detectors
+// ---------------------------------------------------------------------------
+
+priv fn scan_pem_keys(d: [u8], policy: Policy, mut out: Vec<Finding>) {
+    let n = d.len()
+    let i = 0u64
+    let begin_mark = "-----BEGIN "
+    let end_mark = "-----END "
+    let priv_key = "PRIVATE KEY-----"
+    while i + 27u64 <= n {
+        let pos = std.bytes.find(d, i, n, begin_mark)
+        if pos >= n {
+            break
+        }
+        // Find closing "PRIVATE KEY-----" on the header line (within 64 bytes).
+        let hdr_limit = std.num.min(n, pos + 72u64)
+        let pk_pos = std.bytes.find(d, pos + begin_mark.len(), hdr_limit, priv_key)
+        if pk_pos < hdr_limit {
+            let hdr_end = pk_pos + priv_key.len()
+            // Search for matching "-----END ... PRIVATE KEY-----" within 16 KiB.
+            let body_limit = std.num.min(n, hdr_end + 16384u64)
+            let end_pos = std.bytes.find(d, hdr_end, body_limit, end_mark)
+            if end_pos < body_limit {
+                let foot_limit = std.num.min(n, end_pos + 72u64)
+                let end_pk = std.bytes.find(d, end_pos + end_mark.len(), foot_limit, priv_key)
+                if end_pk < foot_limit {
+                    let finish = end_pk + priv_key.len()
+                    push_finding(mut out, policy, pos, finish, .PemPrivateKey, .High, "PEM private key block with matching BEGIN/END headers")
+                    i = finish
+                    continue
+                }
+            }
+            // Even an unclosed BEGIN PRIVATE KEY header with body bytes is high risk.
+            push_finding(mut out, policy, pos, hdr_end, .PemPrivateKey, .High, "PEM private key BEGIN header")
+            i = hdr_end
+        } else {
+            i = pos + begin_mark.len()
+        }
+    }
+}
+
+priv fn scan_prefixed_secrets(d: [u8], policy: Policy, mut out: Vec<Finding>) {
+    let n = d.len()
+    let i = 0u64
+    while i < n {
+        let b = d[i]
+
+        // AWS access key IDs: AKIA / ASIA / ABIA / ACCA + 16 uppercase alnum
+        if b == 65u8 && i + 20u64 <= n && left_word_ok(d, i) {
+            let is_aws = match_lit(d, i, "AKIA")
+                || match_lit(d, i, "ASIA")
+                || match_lit(d, i, "ABIA")
+                || match_lit(d, i, "ACCA")
+            if is_aws {
+                let ok = for k in 4u64..20u64 {
+                    let c = d[i + k]
+                    if !(is_upper(c) || is_digit(c)) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if ok && right_word_ok(d, i + 20u64) {
+                    push_finding(mut out, policy, i, i + 20u64, .AwsAccessKey, .High, "20-character AWS IAM access key ID prefix")
+                    i = i + 20u64
+                    continue
+                }
+            }
+
+            // Google API keys: AIza + 35 base64url chars (39 total)
+            if i + 39u64 <= n && match_lit(d, i, "AIza") {
+                let ok = for k in 4u64..39u64 {
+                    if !is_b64url_char(d[i + k]) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if ok && (i + 39u64 == n || !is_b64url_char(d[i + 39u64])) {
+                    push_finding(mut out, policy, i, i + 39u64, .GoogleApiKey, .High, "39-character Google API key prefix (AIza)")
+                    i = i + 39u64
+                    continue
+                }
+            }
+        }
+
+        // GitHub tokens: ghp_/gho_/ghu_/ghs_/ghr_ (>=30 chars) or github_pat_ (>=22 chars)
+        if b == 103u8 && left_word_ok(d, i) {
+            let gh_prefix = if match_lit(d, i, "ghp_") || match_lit(d, i, "gho_")
+                || match_lit(d, i, "ghu_") || match_lit(d, i, "ghs_") || match_lit(d, i, "ghr_")
+            {
+                4u64
+            } else if match_lit(d, i, "github_pat_") {
+                11u64
+            } else {
+                0u64
+            }
+            if gh_prefix > 0u64 {
+                let min_tail = if gh_prefix == 11u64 { 22u64 } else { 30u64 }
+                let j = i + gh_prefix
+                while j < n && is_word_char(d[j]) {
+                    j = j + 1u64
+                }
+                if j >= i + gh_prefix + min_tail {
+                    push_finding(mut out, policy, i, j, .GithubToken, .High, "GitHub personal or OAuth token prefix")
+                    i = j
+                    continue
+                }
+            }
+        }
+
+        // Anthropic (sk-ant-), OpenAI (sk-proj-/sk-svcacct-/sk-admin-/sk-), Stripe (sk_live_/rk_live_/sk_test_/rk_test_)
+        if (b == 115u8 || b == 114u8) && left_token_ok(d, i) {
+            if b == 115u8 && match_lit(d, i, "sk-ant-") {
+                let j = i + 7u64
+                while j < n && is_token_char(d[j]) {
+                    j = j + 1u64
+                }
+                if j >= i + 31u64 {
+                    push_finding(mut out, policy, i, j, .AnthropicKey, .High, "Anthropic API key prefix (sk-ant-)")
+                    i = j
+                    continue
+                }
+            }
+
+            if b == 115u8 && (match_lit(d, i, "sk-proj-") || match_lit(d, i, "sk-svcacct-") || match_lit(d, i, "sk-admin-")) {
+                let pref = if match_lit(d, i, "sk-proj-") {
+                    8u64
+                } else if match_lit(d, i, "sk-admin-") {
+                    9u64
+                } else {
+                    11u64
+                }
+                let j = i + pref
+                while j < n && is_token_char(d[j]) {
+                    j = j + 1u64
+                }
+                if j >= i + pref + 20u64 {
+                    push_finding(mut out, policy, i, j, .OpenAiKey, .High, "OpenAI scoped API key prefix")
+                    i = j
+                    continue
+                }
+            }
+
+            if match_lit(d, i, "sk_live_") || match_lit(d, i, "rk_live_")
+                || match_lit(d, i, "sk_test_") || match_lit(d, i, "rk_test_")
+            {
+                let is_live = match_lit(d, i, "sk_live_") || match_lit(d, i, "rk_live_")
+                let j = i + 8u64
+                while j < n && is_alnum(d[j]) {
+                    j = j + 1u64
+                }
+                if j >= i + 28u64 && right_word_ok(d, j) {
+                    let conf: Confidence = if is_live { .High } else { .Medium }
+                    let reason = if is_live { "Stripe live secret key prefix" } else { "Stripe test secret key prefix" }
+                    push_finding(mut out, policy, i, j, .StripeKey, conf, reason)
+                    i = j
+                    continue
+                }
+            }
+
+            // Legacy OpenAI keys: sk- followed by >=32 alnum chars containing both letters and digits
+            if b == 115u8 && match_lit(d, i, "sk-") && !match_lit(d, i, "sk-ant-") {
+                let j = i + 3u64
+                let has_alpha = false
+                let has_digit = false
+                while j < n && is_alnum(d[j]) {
+                    if is_alpha(d[j]) { has_alpha = true }
+                    if is_digit(d[j]) { has_digit = true }
+                    j = j + 1u64
+                }
+                if j >= i + 35u64 && has_alpha && has_digit && right_word_ok(d, j) {
+                    push_finding(mut out, policy, i, j, .OpenAiKey, .High, "OpenAI API key prefix (sk-) with mixed alphanumeric body")
+                    i = j
+                    continue
+                }
+            }
+        }
+
+        // Slack tokens: xoxb-/xoxp-/xoxa-/xoxr-/xoxs-/xapp-
+        if b == 120u8 && left_token_ok(d, i) {
+            let is_slack = match_lit(d, i, "xoxb-") || match_lit(d, i, "xoxp-")
+                || match_lit(d, i, "xoxa-") || match_lit(d, i, "xoxr-")
+                || match_lit(d, i, "xoxs-") || match_lit(d, i, "xapp-")
+            if is_slack {
+                let j = i + 5u64
+                while j < n && is_token_char(d[j]) {
+                    j = j + 1u64
+                }
+                if j >= i + 24u64 {
+                    push_finding(mut out, policy, i, j, .SlackToken, .High, "Slack workspace or app token prefix")
+                    i = j
+                    continue
+                }
+            }
+        }
+
+        // JSON Web Tokens: eyJ<b64url>.eyJ<b64url>.<b64url>
+        if b == 101u8 && i + 24u64 <= n && match_lit(d, i, "eyJ") && left_word_ok(d, i) {
+            let p1 = i + 3u64
+            while p1 < n && is_b64url_char(d[p1]) { p1 = p1 + 1u64 }
+            if p1 - i >= 12u64 && p1 + 5u64 < n && d[p1] == 46u8 && match_lit(d, p1 + 1u64, "eyJ") {
+                let p2 = p1 + 4u64
+                while p2 < n && is_b64url_char(d[p2]) { p2 = p2 + 1u64 }
+                if p2 - (p1 + 1u64) >= 12u64 && p2 + 1u64 < n && d[p2] == 46u8 {
+                    let p3 = p2 + 1u64
+                    while p3 < n && is_b64url_char(d[p3]) { p3 = p3 + 1u64 }
+                    if p3 - (p2 + 1u64) >= 16u64 && (p3 == n || !is_b64url_char(d[p3])) {
+                        push_finding(mut out, policy, i, p3, .Jwt, .High, "3-segment base64url JWT with JSON header and payload")
+                        i = p3
+                        continue
+                    }
+                }
+            }
+        }
+
+        i = i + 1u64
+    }
+}
+
+priv fn scan_url_credentials(d: [u8], policy: Policy, mut out: Vec<Finding>) {
+    let n = d.len()
+    let i = 0u64
+    while i + 6u64 < n {
+        let sep = std.bytes.find(d, i, n, "://")
+        if sep >= n {
+            break
+        }
+        // Require at least 2 ASCII scheme chars immediately before "://"
+        let scheme_ok = sep >= 2u64 && is_alpha(d[sep - 1u64])
+        if scheme_ok {
+            let u_start = sep + 3u64
+            let j = u_start
+            while j < n && is_url_user_char(d[j]) {
+                j = j + 1u64
+            }
+            if j > u_start && j < n && d[j] == 58u8 { // ':'
+                let p_start = j + 1u64
+                let k = p_start
+                while k < n && is_url_pass_char(d[k]) {
+                    k = k + 1u64
+                }
+                if k > p_start && k + 1u64 < n && d[k] == 64u8 && is_host_char(d[k + 1u64]) {
+                    // Redact user:password while keeping scheme:// and @host visible for debugging.
+                    push_finding(mut out, policy, u_start, k, .UrlCredential, .High, "Embedded user:password credentials in URL authority")
+                    i = k + 1u64
+                    continue
+                }
+            }
+        }
+        i = sep + 3u64
+    }
+}
+
+priv fn scan_auth_headers(d: [u8], policy: Policy, mut out: Vec<Finding>) {
+    let n = d.len()
+    let i = 0u64
+    while i + 20u64 < n {
+        if (d[i] == 65u8 || d[i] == 97u8) && left_word_ok(d, i) && match_lit_ci(d, i, "authorization") {
+            let j = i + 13u64
+            while j < n && (d[j] == 32u8 || d[j] == 9u8) { j = j + 1u64 }
+            if j < n && (d[j] == 58u8 || d[j] == 61u8) { // ':' or '='
+                j = j + 1u64
+                // Skip spaces and optional opening quote (e.g., JSON `"Authorization": "Bearer ..."`)
+                while j < n && (d[j] == 32u8 || d[j] == 9u8 || d[j] == 34u8 || d[j] == 39u8) {
+                    j = j + 1u64
+                }
+                let scheme_len = if match_lit_ci(d, j, "bearer ") {
+                    7u64
+                } else if match_lit_ci(d, j, "basic ") {
+                    6u64
+                } else {
+                    0u64
+                }
+                if scheme_len > 0u64 {
+                    let t_start = j + scheme_len
+                    while t_start < n && (d[t_start] == 32u8 || d[t_start] == 9u8) {
+                        t_start = t_start + 1u64
+                    }
+                    // Never re-match already-redacted `[AUTH_TOKEN...]` placeholders.
+                    if t_start < n && d[t_start] != 91u8 {
+                        let t_end = t_start
+                        while t_end < n && is_auth_token_char(d[t_end]) {
+                            t_end = t_end + 1u64
+                        }
+                        if t_end >= t_start + 16u64 {
+                            push_finding(mut out, policy, t_start, t_end, .AuthHeader, .High, "Authorization Bearer/Basic credential token")
+                            i = t_end
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PII detectors
+// ---------------------------------------------------------------------------
+
+priv fn scan_emails(d: [u8], policy: Policy, mut out: Vec<Finding>) {
+    let n = d.len()
+    let i = 1u64
+    while i + 4u64 < n {
+        if d[i] != 64u8 { // '@'
+            i = i + 1u64
+            continue
+        }
+        // Scan backwards for local part (bounded to 64 bytes per RFC 5321).
+        let l = i
+        while l > 0u64 && i - l < 64u64 && is_email_local_char(d[l - 1u64]) {
+            l = l - 1u64
+        }
+        // Trim leading dots
+        while l < i && d[l] == 46u8 {
+            l = l + 1u64
+        }
+        // Reject if immediately preceded by ':' or '/' (e.g. URL authority already handled) or '['.
+        let prev_bad = l > 0u64 && (d[l - 1u64] == 58u8 || d[l - 1u64] == 47u8 || d[l - 1u64] == 91u8 || is_email_local_char(d[l - 1u64]))
+        if prev_bad || l >= i || d[i - 1u64] == 46u8 {
+            i = i + 1u64
+            continue
+        }
+
+        // Scan forward for domain labels: label ('.' label)+
+        let r = i + 1u64
+        let label_len = 0u64
+        let last_label_start = r
+        let dot_count = 0u64
+        let valid_domain = true
+        while r < n && r - (i + 1u64) < 253u64 {
+            let c = d[r]
+            if is_alnum(c) {
+                label_len = label_len + 1u64
+                r = r + 1u64
+            } else if c == 45u8 { // '-'
+                if label_len == 0u64 {
+                    valid_domain = false
+                    break
+                }
+                label_len = label_len + 1u64
+                r = r + 1u64
+            } else if c == 46u8 { // '.'
+                if label_len == 0u64 || d[r - 1u64] == 45u8 {
+                    break
+                }
+                dot_count = dot_count + 1u64
+                label_len = 0u64
+                r = r + 1u64
+                last_label_start = r
+            } else {
+                break
+            }
+        }
+        // Strip trailing dot if sentence-ending punctuation followed the email.
+        if r > i + 1u64 && d[r - 1u64] == 46u8 {
+            r = r - 1u64
+            if dot_count > 0u64 { dot_count = dot_count - 1u64 }
+            // Recompute last_label_start
+            let scan_back = r
+            while scan_back > i + 1u64 && d[scan_back - 1u64] != 46u8 {
+                scan_back = scan_back - 1u64
+            }
+            last_label_start = scan_back
+        }
+        let tld_len = if r >= last_label_start { r - last_label_start } else { 0u64 }
+        let tld_alpha = tld_len >= 2u64 && tld_len <= 24u64
+        if tld_alpha {
+            for k in last_label_start..r {
+                if !is_alpha(d[k]) {
+                    tld_alpha = false
+                    break
+                }
+            }
+        }
+        let end_ok = r == n || (!is_alnum(d[r]) && d[r] != 64u8)
+        if valid_domain && dot_count >= 1u64 && tld_alpha && end_ok && d[r - 1u64] != 45u8 {
+            push_finding(mut out, policy, l, r, .Email, .High, "RFC-structured email address with valid domain TLD")
+            i = r
+        } else {
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn scan_ssns(d: [u8], policy: Policy, mut out: Vec<Finding>) {
+    let n = d.len()
+    let i = 0u64
+    while i + 11u64 <= n {
+        let left_ok = i == 0u64 || (!is_alnum(d[i - 1u64]) && d[i - 1u64] != 45u8 && d[i - 1u64] != 95u8)
+        let right_ok = i + 11u64 == n || (!is_alnum(d[i + 11u64]) && d[i + 11u64] != 45u8 && d[i + 11u64] != 95u8)
+        if left_ok && right_ok
+            && is_digit(d[i]) && is_digit(d[i + 1u64]) && is_digit(d[i + 2u64])
+            && d[i + 3u64] == 45u8
+            && is_digit(d[i + 4u64]) && is_digit(d[i + 5u64])
+            && d[i + 6u64] == 45u8
+            && is_digit(d[i + 7u64]) && is_digit(d[i + 8u64]) && is_digit(d[i + 9u64]) && is_digit(d[i + 10u64])
+        {
+            let area = (d[i] - 48u8).to_u64() * 100u64
+                + (d[i + 1u64] - 48u8).to_u64() * 10u64
+                + (d[i + 2u64] - 48u8).to_u64()
+            let grp = (d[i + 4u64] - 48u8).to_u64() * 10u64
+                + (d[i + 5u64] - 48u8).to_u64()
+            let ser = (d[i + 7u64] - 48u8).to_u64() * 1000u64
+                + (d[i + 8u64] - 48u8).to_u64() * 100u64
+                + (d[i + 9u64] - 48u8).to_u64() * 10u64
+                + (d[i + 10u64] - 48u8).to_u64()
+            // SSA issuance rules: area != 000, != 666, < 900; group != 00; serial != 0000
+            if area != 0u64 && area != 666u64 && area < 900u64 && grp != 0u64 && ser != 0u64 {
+                push_finding(mut out, policy, i, i + 11u64, .Ssn, .High, "AAA-GG-SSSS format valid under SSA area/group/serial rules")
+                i = i + 11u64
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn luhn_valid(digits: [u8; 19], count: u64) -> bool {
+    let sum = 0u64
+    let dbl = false
+    let idx = count
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let v = digits[idx].to_u64()
+        if dbl {
+            let v2 = v * 2u64
+            sum = sum + (if v2 > 9u64 { v2 - 9u64 } else { v2 })
+        } else {
+            sum = sum + v
+        }
+        dbl = !dbl
+    }
+    sum % 10u64 == 0u64
+}
+
+priv fn card_network_reason(digits: [u8; 19], count: u64) -> Option<str> {
+    let d0 = digits[0].to_u64()
+    let d2 = d0 * 10u64 + digits[1].to_u64()
+    let d4 = d2 * 100u64 + digits[2].to_u64() * 10u64 + digits[3].to_u64()
+    if d0 == 4u64 && (count == 13u64 || count == 16u64 || count == 19u64) {
+        return .Some("Luhn-valid Visa payment card number")
+    }
+    if count == 16u64 && ((d2 >= 51u64 && d2 <= 55u64) || (d4 >= 2221u64 && d4 <= 2720u64)) {
+        return .Some("Luhn-valid Mastercard payment card number")
+    }
+    if count == 15u64 && (d2 == 34u64 || d2 == 37u64) {
+        return .Some("Luhn-valid American Express payment card number")
+    }
+    if (count == 16u64 || count == 19u64) && (d4 == 6011u64 || d2 == 65u64 || (d4 >= 6440u64 && d4 <= 6499u64)) {
+        return .Some("Luhn-valid Discover payment card number")
+    }
+    if count == 16u64 && d4 >= 3528u64 && d4 <= 3589u64 {
+        return .Some("Luhn-valid JCB payment card number")
+    }
+    if count == 14u64 && ((d4 >= 3000u64 && d4 <= 3059u64) || d2 == 36u64 || d2 == 38u64) {
+        return .Some("Luhn-valid Diners Club payment card number")
+    }
+    .None
+}
+
+priv fn scan_payment_cards(d: [u8], policy: Policy, mut out: Vec<Finding>) {
+    let n = d.len()
+    let i = 0u64
+    while i + 13u64 <= n {
+        if !is_digit(d[i]) {
+            i = i + 1u64
+            continue
+        }
+        // Reject if preceded by digit, hex letter, '_', '.', or ':' (avoids hashes/tags/decimals).
+        let left_ok = i == 0u64 || (!is_alnum(d[i - 1u64]) && d[i - 1u64] != 95u8 && d[i - 1u64] != 46u8 && d[i - 1u64] != 58u8)
+        if !left_ok {
+            i = i + 1u64
+            continue
+        }
+
+        let digits: [u8; 19] = [0u8; 19]
+        let count = 0u64
+        let sep = 0u8 // 0 = unset, '-' or ' '
+        let j = i
+        let last_digit_end = i
+        let overflowed = false
+        while j < n {
+            let c = d[j]
+            if is_digit(c) {
+                if count >= 19u64 {
+                    overflowed = true
+                    break
+                }
+                digits[count] = c - 48u8
+                count = count + 1u64
+                j = j + 1u64
+                last_digit_end = j
+            } else if (c == 45u8 || c == 32u8) && j + 1u64 < n && is_digit(d[j + 1u64]) {
+                if sep == 0u8 {
+                    sep = c
+                } else if sep != c {
+                    break
+                }
+                j = j + 1u64
+            } else {
+                break
+            }
+        }
+
+        let right_ok = !overflowed && (last_digit_end == n || (!is_alnum(d[last_digit_end]) && d[last_digit_end] != 95u8 && d[last_digit_end] != 46u8))
+        if right_ok && count >= 13u64 && count <= 19u64 && luhn_valid(digits, count) {
+            if card_network_reason(digits, count) is .Some(reason) {
+                push_finding(mut out, policy, i, last_digit_end, .PaymentCard, .High, reason)
+                i = last_digit_end
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn is_nanp_lead(b: u8) -> bool { b >= 50u8 && b <= 57u8 } // '2'..'9'
+
+priv fn scan_phones(d: [u8], policy: Policy, mut out: Vec<Finding>) {
+    let n = d.len()
+    let i = 0u64
+    while i + 12u64 <= n {
+        let left_ok = i == 0u64 || (!is_alnum(d[i - 1u64]) && d[i - 1u64] != 45u8 && d[i - 1u64] != 46u8 && d[i - 1u64] != 95u8)
+        if !left_ok {
+            i = i + 1u64
+            continue
+        }
+
+        // Form 1: +1[- ]? (NXX)[- ]NXX-XXXX or +1-NXX-NXX-XXXX
+        if d[i] == 43u8 && i + 14u64 <= n && d[i + 1u64] == 49u8 {
+            let p = i + 2u64
+            if p < n && (d[p] == 45u8 || d[p] == 32u8) { p = p + 1u64 }
+            if p + 14u64 <= n && d[p] == 40u8
+                && is_nanp_lead(d[p + 1u64]) && is_digit(d[p + 2u64]) && is_digit(d[p + 3u64])
+                && d[p + 4u64] == 41u8 && (d[p + 5u64] == 32u8 || d[p + 5u64] == 45u8)
+                && is_nanp_lead(d[p + 6u64]) && is_digit(d[p + 7u64]) && is_digit(d[p + 8u64])
+                && d[p + 9u64] == 45u8
+                && is_digit(d[p + 10u64]) && is_digit(d[p + 11u64]) && is_digit(d[p + 12u64]) && is_digit(d[p + 13u64])
+            {
+                let end = p + 14u64
+                if end == n || (!is_alnum(d[end]) && d[end] != 45u8) {
+                    push_finding(mut out, policy, i, end, .Phone, .High, "E.164 +1 NANP phone number")
+                    i = end
+                    continue
+                }
+            } else if p + 12u64 <= n
+                && is_nanp_lead(d[p]) && is_digit(d[p + 1u64]) && is_digit(d[p + 2u64])
+                && (d[p + 3u64] == 45u8 || d[p + 3u64] == 32u8)
+                && is_nanp_lead(d[p + 4u64]) && is_digit(d[p + 5u64]) && is_digit(d[p + 6u64])
+                && d[p + 7u64] == d[p + 3u64]
+                && is_digit(d[p + 8u64]) && is_digit(d[p + 9u64]) && is_digit(d[p + 10u64]) && is_digit(d[p + 11u64])
+            {
+                let end = p + 12u64
+                if end == n || (!is_alnum(d[end]) && d[end] != 45u8) {
+                    push_finding(mut out, policy, i, end, .Phone, .High, "E.164 +1 NANP phone number")
+                    i = end
+                    continue
+                }
+            }
+        }
+
+        // Form 2: (NXX) NXX-XXXX
+        if d[i] == 40u8 && i + 14u64 <= n
+            && is_nanp_lead(d[i + 1u64]) && is_digit(d[i + 2u64]) && is_digit(d[i + 3u64])
+            && d[i + 4u64] == 41u8 && (d[i + 5u64] == 32u8 || d[i + 5u64] == 45u8)
+            && is_nanp_lead(d[i + 6u64]) && is_digit(d[i + 7u64]) && is_digit(d[i + 8u64])
+            && d[i + 9u64] == 45u8
+            && is_digit(d[i + 10u64]) && is_digit(d[i + 11u64]) && is_digit(d[i + 12u64]) && is_digit(d[i + 13u64])
+        {
+            let end = i + 14u64
+            if end == n || (!is_alnum(d[end]) && d[end] != 45u8) {
+                push_finding(mut out, policy, i, end, .Phone, .High, "Parenthesized NANP phone number")
+                i = end
+                continue
+            }
+        }
+
+        // Form 3: NXX-NXX-XXXX (Medium confidence because hyphenated 3-3-4 codes can appear in IDs)
+        if is_nanp_lead(d[i]) && is_digit(d[i + 1u64]) && is_digit(d[i + 2u64])
+            && d[i + 3u64] == 45u8
+            && is_nanp_lead(d[i + 4u64]) && is_digit(d[i + 5u64]) && is_digit(d[i + 6u64])
+            && d[i + 7u64] == 45u8
+            && is_digit(d[i + 8u64]) && is_digit(d[i + 9u64]) && is_digit(d[i + 10u64]) && is_digit(d[i + 11u64])
+        {
+            let end = i + 12u64
+            if end == n || (!is_alnum(d[end]) && d[end] != 45u8 && d[end] != 46u8) {
+                push_finding(mut out, policy, i, end, .Phone, .Medium, "Hyphenated NANP phone number")
+                i = end
+                continue
+            }
+        }
+
+        i = i + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Overlap resolution: priority-ordered acceptance, then sorted by start ASC
+// ---------------------------------------------------------------------------
+
+priv fn confidence_rank(c: Confidence) -> u64 {
+    match c {
+        .High => 0u64
+        .Medium => 1u64
+    }
+}
+
+priv fn cmp_priority(a: Finding, b: Finding) -> std.Ordering {
+    let ca = confidence_rank(a.confidence)
+    let cb = confidence_rank(b.confidence)
+    if ca != cb {
+        return ca.cmp(cb)
+    }
+    let la = a.span.len()
+    let lb = b.span.len()
+    if la != lb {
+        return lb.cmp(la) // longer span wins
+    }
+    if a.span.start != b.span.start {
+        return a.span.start.cmp(b.span.start)
+    }
+    a.kind.cmp(b.kind)
+}
+
+priv fn spans_overlap(a: Span, b: Span) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+priv fn resolve_overlaps(move candidates: Vec<Finding>) -> Vec<Finding> {
+    if candidates.len() <= 1u64 {
+        return candidates
+    }
+    candidates.sort_by { (a: Finding, b: Finding) -> std.Ordering => cmp_priority(a, b) }
+    let accepted: Vec<Finding> = []
+    for cand in move candidates {
+        let clashes = for kept in accepted {
+            if spans_overlap(cand.span, kept.span) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !clashes {
+            accepted.push(move cand)
+        }
+    }
+    accepted.sort_by { (a: Finding, b: Finding) -> std.Ordering => a.span.start.cmp(b.span.start) }
+    accepted
+}
+
+/// Scans UTF-8 text and returns sorted, strictly non-overlapping, evidence-bearing findings.
+/// Provably pure (`caps: []`, no I/O, no clock, no unsafe).
+pub fn scan(input: str, policy: Policy = Policy.all()) -> Vec<Finding> {
+    let candidates: Vec<Finding> = []
+    if input.is_empty() {
+        return candidates
+    }
+    if policy.secrets {
+        scan_pem_keys(input, policy, mut candidates)
+        scan_prefixed_secrets(input, policy, mut candidates)
+        scan_url_credentials(input, policy, mut candidates)
+        scan_auth_headers(input, policy, mut candidates)
+    }
+    if policy.pii {
+        scan_emails(input, policy, mut candidates)
+        scan_ssns(input, policy, mut candidates)
+        scan_payment_cards(input, policy, mut candidates)
+        scan_phones(input, policy, mut candidates)
+    }
+    resolve_overlaps(move candidates)
+}

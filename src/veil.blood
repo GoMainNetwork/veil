@@ -1,0 +1,63 @@
+namespace veil
+
+/// Library semantic version.
+pub fn version() -> str {
+    "0.1.0"
+}
+
+priv fn write_finding(mut w: std.json.Writer, f: Finding) {
+    w.object { mut w =>
+        w.field_u64("start", f.span.start)
+        w.field_u64("end", f.span.end)
+        w.field_str("kind", f.kind.label())
+        w.field_str("category", f.category.as_str())
+        w.field_str("confidence", f.confidence.as_str())
+        w.field_str("rule", f.rule)
+        w.field_str("reason", f.reason)
+        w.field_str("replacement", f.replacement)
+    }
+}
+
+/// Encodes a plain-text `Report` as deterministic RFC 8259 JSON (zero raw secret echo).
+pub fn report_to_json(r: Report) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("version", version())
+        w.field_str("text", r.text)
+        w.field_u64("count", r.count())
+        w.field_u64("secret_count", r.secret_count())
+        w.field_u64("pii_count", r.pii_count())
+        w.field_array("findings") { mut w =>
+            for f in r.findings {
+                write_finding(mut w, f)
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Encodes a structured `JsonReport` as deterministic RFC 8259 JSON.
+pub fn json_report_to_json(r: JsonReport) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("version", version())
+        w.field_str("json", r.json)
+        w.field_u64("count", r.count())
+        w.field_array("findings") { mut w =>
+            for jf in r.findings {
+                w.object { mut w =>
+                    w.field_str("path", jf.path)
+                    w.field_u64("start", jf.finding.span.start)
+                    w.field_u64("end", jf.finding.span.end)
+                    w.field_str("kind", jf.finding.kind.label())
+                    w.field_str("category", jf.finding.category.as_str())
+                    w.field_str("confidence", jf.finding.confidence.as_str())
+                    w.field_str("rule", jf.finding.rule)
+                    w.field_str("reason", jf.finding.reason)
+                    w.field_str("replacement", jf.finding.replacement)
+                }
+            }
+        }
+    }
+    w.finish()
+}

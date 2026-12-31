@@ -1,0 +1,82 @@
+namespace veil.wasm
+
+// Ultra-compact WebAssembly C-ABI surface for `veil` (`wasm32-unknown-unknown --emit cdylib`).
+// Zero `std.Unsafe`, zero host imports, `caps: []`.
+//
+// Flags bitmask:
+//   bit 0 (1): enable secret detectors
+//   bit 1 (2): enable PII detectors
+//   bit 2 (4): high-confidence only
+//   bit 3 (8): parse input as JSON and scrub string leaves (emits JsonReport JSON)
+//
+// Mode:
+//   0 = Redact
+//   1 = Number
+//   2 = Pseudonymize (uses `key` bytes as HMAC-SHA256 key)
+//
+// Return value of `veil_scrub`:
+//   >= 0: number of UTF-8 JSON bytes written to `out`
+//   <= -2: `out` was too small; exact required byte length is `-(ret + 2)`
+//   -1: invalid UTF-8 input
+
+priv fn write_out(src: [u8], mut out: [u8]) -> i32 {
+    let n = src.len()
+    if n > out.len() {
+        return -(n.to_i32() + 2i32)
+    }
+    for i in 0u64..n {
+        out[i] = src[i]
+    }
+    n.to_i32()
+}
+
+priv fn error_json(msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("version", veil.version())
+        w.field_str("error", msg)
+    }
+    w.finish()
+}
+
+/// Writes the semantic version string into `out` and returns bytes written (or `-(needed + 2)`).
+@export("veil_version")
+pub fn veil_version(mut out: [u8]) -> i32 {
+    write_out(veil.version(), mut out)
+}
+
+/// Scans and scrubs `input` in the browser or edge runtime, writing a JSON evidence report to `out`.
+@export("veil_scrub")
+pub fn veil_scrub(input: [u8], key: [u8], mode: u32, flags: u32, mut out: [u8]) -> i32 {
+    let text = try { std.text.from_utf8_slice(input)? } catch {
+        std.Malformed { .. } => return -1i32
+    }
+    let key_str = try { std.text.from_utf8_slice(key)? } catch {
+        std.Malformed { .. } => return -1i32
+    }
+
+    let policy = veil.Policy {
+        secrets: (flags & 1u32) != 0u32,
+        pii: (flags & 2u32) != 0u32,
+        min_confidence: if (flags & 4u32) != 0u32 { veil.Confidence.High } else { veil.Confidence.Medium },
+    }
+    let m: veil.Mode = match mode {
+        1u32 => .Number
+        2u32 => .Pseudonymize { key: key_str }
+        _ => .Redact
+    }
+
+    let json = if (flags & 8u32) != 0u32 {
+        try {
+            let jr = veil.scrub_json(text, m, policy)?
+            veil.json_report_to_json(jr)
+        } catch {
+            std.json.Bad { .. } => error_json("Input is not valid RFC 8259 JSON.")
+        }
+    } else {
+        let r = veil.scrub(text, m, policy)
+        veil.report_to_json(r)
+    }
+
+    write_out(json, mut out)
+}
