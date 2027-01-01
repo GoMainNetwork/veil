@@ -1,8 +1,8 @@
 namespace veil
 
-/// Library semantic version.
+/// Library semantic version (Heart Edition, Lean 4.35.0 certified kernels + sealed Wasm).
 pub fn version() -> str {
-    "0.1.0"
+    "0.2.0"
 }
 
 priv fn write_finding(mut w: std.json.Writer, f: Finding) {

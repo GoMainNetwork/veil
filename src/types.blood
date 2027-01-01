@@ -184,15 +184,11 @@ pub fn Policy.with_min_confidence(p: Policy, level: Confidence) -> Policy {
 }
 
 pub fn Policy.allows(p: Policy, category: Category, confidence: Confidence) -> bool {
-    let cat_ok = match category {
-        .Secret => p.secrets
-        .Pii => p.pii
-    }
-    let conf_ok = match p.min_confidence {
-        .Medium => true
-        .High => confidence is .High
-    }
-    cat_ok && conf_ok
+    let scope = (if p.secrets { 1u8 } else { 0u8 }) + (if p.pii { 2u8 } else { 0u8 })
+    let min_conf = if p.min_confidence is .High { 1u8 } else { 0u8 }
+    let cat = if category is .Secret { 1u8 } else { 2u8 }
+    let conf = if confidence is .High { 1u8 } else { 0u8 }
+    admit_veil_policy(scope, min_conf, cat, conf)
 }
 
 /// Output of scrubbing plain text.

@@ -30,7 +30,7 @@ priv fn is_email_local_char(b: u8) -> bool {
     is_alnum(b) || b == 46u8 || b == 95u8 || b == 37u8 || b == 43u8 || b == 45u8
 }
 priv fn is_url_user_char(b: u8) -> bool {
-    is_alnum(b) || b == 46u8 || b == 95u8 || b == 45u8 || b == 126u8 || b == 37u8 || b == 43u8
+    admit_veil_url_user_byte(b)
 }
 priv fn is_url_pass_char(b: u8) -> bool {
     // Printable ASCII excluding whitespace, '@', '/', '?', '#', '[', ']', '"', '\'', '<', '>', '\\', '`'
@@ -90,7 +90,7 @@ priv fn push_finding(
     confidence: Confidence,
     reason: str,
 ) {
-    if end <= start {
+    if !admit_veil_span_bounds(start, end, 18446744073709551615u64) {
         return
     }
     let cat = kind.category()
@@ -388,8 +388,8 @@ priv fn scan_auth_headers(d: [u8], policy: Policy, mut out: Vec<Finding>) {
                     while t_start < n && (d[t_start] == 32u8 || d[t_start] == 9u8) {
                         t_start = t_start + 1u64
                     }
-                    // Never re-match already-redacted `[AUTH_TOKEN...]` placeholders.
-                    if t_start < n && d[t_start] != 91u8 {
+                    // Never re-match already-redacted `[AUTH_TOKEN...]` placeholders (certified byte gate).
+                    if t_start < n && admit_veil_auth_lead_byte(d[t_start]) {
                         let t_end = t_start
                         while t_end < n && is_auth_token_char(d[t_end]) {
                             t_end = t_end + 1u64
@@ -518,8 +518,8 @@ priv fn scan_ssns(d: [u8], policy: Policy, mut out: Vec<Finding>) {
                 + (d[i + 8u64] - 48u8).to_u64() * 100u64
                 + (d[i + 9u64] - 48u8).to_u64() * 10u64
                 + (d[i + 10u64] - 48u8).to_u64()
-            // SSA issuance rules: area != 000, != 666, < 900; group != 00; serial != 0000
-            if area != 0u64 && area != 666u64 && area < 900u64 && grp != 0u64 && ser != 0u64 {
+            // Certified SSA issuance gate: area != 000, != 666, < 900; group != 00; serial != 0000
+            if admit_veil_ssn_parts(area.to_u32(), grp.to_u32(), ser.to_u32()) {
                 push_finding(mut out, policy, i, i + 11u64, .Ssn, .High, "AAA-GG-SSSS format valid under SSA area/group/serial rules")
                 i = i + 11u64
                 continue
@@ -548,28 +548,28 @@ priv fn luhn_valid(digits: [u8; 19], count: u64) -> bool {
 }
 
 priv fn card_network_reason(digits: [u8; 19], count: u64) -> Option<str> {
-    let d0 = digits[0].to_u64()
-    let d2 = d0 * 10u64 + digits[1].to_u64()
-    let d4 = d2 * 100u64 + digits[2].to_u64() * 10u64 + digits[3].to_u64()
-    if d0 == 4u64 && (count == 13u64 || count == 16u64 || count == 19u64) {
+    let d0 = digits[0].to_u32()
+    let d2 = d0 * 10u32 + digits[1].to_u32()
+    let d4 = d2 * 100u32 + digits[2].to_u32() * 10u32 + digits[3].to_u32()
+    if !admit_veil_card_prefix(d0, d2, d4, count.to_u32()) {
+        return .None
+    }
+    if d0 == 4u32 {
         return .Some("Luhn-valid Visa payment card number")
     }
-    if count == 16u64 && ((d2 >= 51u64 && d2 <= 55u64) || (d4 >= 2221u64 && d4 <= 2720u64)) {
+    if count == 16u64 && ((d2 >= 51u32 && d2 <= 55u32) || (d4 >= 2221u32 && d4 <= 2720u32)) {
         return .Some("Luhn-valid Mastercard payment card number")
     }
-    if count == 15u64 && (d2 == 34u64 || d2 == 37u64) {
+    if count == 15u64 && (d2 == 34u32 || d2 == 37u32) {
         return .Some("Luhn-valid American Express payment card number")
     }
-    if (count == 16u64 || count == 19u64) && (d4 == 6011u64 || d2 == 65u64 || (d4 >= 6440u64 && d4 <= 6499u64)) {
+    if d4 == 6011u32 || d2 == 65u32 || (d4 >= 6440u32 && d4 <= 6499u32) {
         return .Some("Luhn-valid Discover payment card number")
     }
-    if count == 16u64 && d4 >= 3528u64 && d4 <= 3589u64 {
+    if count == 16u64 && d4 >= 3528u32 && d4 <= 3589u32 {
         return .Some("Luhn-valid JCB payment card number")
     }
-    if count == 14u64 && ((d4 >= 3000u64 && d4 <= 3059u64) || d2 == 36u64 || d2 == 38u64) {
-        return .Some("Luhn-valid Diners Club payment card number")
-    }
-    .None
+    .Some("Luhn-valid Diners Club payment card number")
 }
 
 priv fn scan_payment_cards(d: [u8], policy: Policy, mut out: Vec<Finding>) {
@@ -737,7 +737,7 @@ priv fn cmp_priority(a: Finding, b: Finding) -> std.Ordering {
 }
 
 priv fn spans_overlap(a: Span, b: Span) -> bool {
-    a.start < b.end && b.start < a.end
+    veil_spans_overlap(a.start, a.end, b.start, b.end)
 }
 
 priv fn resolve_overlaps(move candidates: Vec<Finding>) -> Vec<Finding> {

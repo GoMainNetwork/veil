@@ -18,7 +18,7 @@ priv struct Options {
 }
 
 priv fn usage() -> str {
-    "veil ${veil.version()} — provably-pure secret & PII redactor (GoMain EV, Inc.)\n\nUSAGE:\n  veil [scan|redact|number|pseudo] [OPTIONS] [FILE]\n\nOPTIONS:\n  --mode redact|number|pseudo   Replacement mode (default: redact)\n  --key SECRET                  HMAC-SHA256 key for pseudo mode (or VEIL_KEY env var)\n  --json                        Parse input as JSON and scrub string leaves\n  --report-json                 Emit full evidence report as JSON\n  --secrets-only                Detect secrets only\n  --pii-only                    Detect PII only\n  --high-confidence             Keep only high-confidence findings\n  --fail-on-findings            Exit with code 2 when any finding is detected\n  -V, --version                 Print version\n  -h, --help                    Print this help\n"
+    "veil ${veil.version()} — provably-pure Heart secret & PII redactor (GoMain EV, Inc.)\n\nUSAGE:\n  veil [scan|redact|number|pseudo] [OPTIONS] [FILE]\n\nOPTIONS:\n  --mode redact|number|pseudo   Replacement mode (default: redact)\n  --key SECRET                  HMAC-SHA256 key for pseudo mode (or VEIL_KEY env var)\n  --json                        Parse input as JSON and scrub string leaves\n  --report-json                 Emit full evidence report as JSON\n  --secrets-only                Detect secrets only\n  --pii-only                    Detect PII only\n  --high-confidence             Keep only high-confidence findings\n  --fail-on-findings            Exit with code 2 when any finding is detected\n  -V, --version                 Print version\n  -h, --help                    Print this help\n"
 }
 
 priv fn parse_args(args: Vec<str>) -> Result<Options, str> {

@@ -21,7 +21,10 @@ namespace veil.wasm
 
 priv fn write_out(src: [u8], mut out: [u8]) -> i32 {
     let n = src.len()
-    if n > out.len() {
+    if !veil.admit_veil_wasm_output(n, out.len()) {
+        if n > 1048576u64 {
+            return -1i32
+        }
         return -(n.to_i32() + 2i32)
     }
     for i in 0u64..n {

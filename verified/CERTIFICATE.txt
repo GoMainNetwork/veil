@@ -1,0 +1,77 @@
+LeanRust certificate
+fragment: leanrust-core-3
+status: CERTIFIED
+lean: leanprover/lean4:v4.35.0
+fingerprint: blake3:303e5733ec37e61e53bec17f41eecfa0fb877fe469750ed7af146a26290390f7
+kernel_blake3: a43e174c84a900ff2bd78eb830b695b2ea902c17c77178598b92db2a0042a900
+proof_blake3: 9838f309f5b90f477cc9b32b0d1c9c4c2813d4615b0a340946699cc25224462a
+overflow_freedom: PROVED (SafeUnhackable / cmdSafe for all fixed-width integer ops)
+axioms: AUDITED (standard Lean foundational axioms only; 0 sorry, 0 compiler axioms)
+
+admit_veil_ssn_parts (verified/src/certified.rs:13)
+  theorem: Generated.admit_veil_ssn_parts_unhackable (SafeUnhackable; axioms: propext, Quot.sound)
+  ensures: 3
+  theorem: Generated.admit_veil_ssn_parts_typed (axioms: propext, Quot.sound)
+  theorem: Generated.admit_veil_ssn_parts_noninterfering (axioms: propext, Classical.choice, Quot.sound)
+  noninterference: claimed for confidentiality and integrity
+
+admit_veil_card_prefix (verified/src/certified.rs:29)
+  theorem: Generated.admit_veil_card_prefix_unhackable (SafeUnhackable; axioms: propext, Classical.choice, Quot.sound)
+  ensures: 3
+  theorem: Generated.admit_veil_card_prefix_typed (axioms: propext, Quot.sound)
+  theorem: Generated.admit_veil_card_prefix_noninterfering (axioms: propext, Classical.choice, Quot.sound)
+  noninterference: claimed for confidentiality and integrity
+
+admit_veil_span_bounds (verified/src/certified.rs:57)
+  theorem: Generated.admit_veil_span_bounds_unhackable (SafeUnhackable; axioms: propext, Quot.sound)
+  ensures: 2
+  theorem: Generated.admit_veil_span_bounds_typed (axioms: propext, Quot.sound)
+  theorem: Generated.admit_veil_span_bounds_noninterfering (axioms: propext, Classical.choice, Quot.sound)
+  noninterference: claimed for confidentiality and integrity
+
+veil_spans_overlap (verified/src/certified.rs:70)
+  theorem: Generated.veil_spans_overlap_unhackable (SafeUnhackable; axioms: propext, Quot.sound)
+  ensures: 2
+  theorem: Generated.veil_spans_overlap_typed (axioms: propext, Quot.sound)
+  theorem: Generated.veil_spans_overlap_noninterfering (axioms: propext, Classical.choice, Quot.sound)
+  noninterference: claimed for confidentiality and integrity
+
+admit_veil_policy (verified/src/certified.rs:85)
+  theorem: Generated.admit_veil_policy_unhackable (SafeUnhackable; axioms: propext, Classical.choice, Quot.sound)
+  ensures: 4
+  theorem: Generated.admit_veil_policy_typed (axioms: propext, Quot.sound)
+  theorem: Generated.admit_veil_policy_noninterfering (axioms: propext, Classical.choice, Quot.sound)
+  noninterference: claimed for confidentiality and integrity
+
+admit_veil_url_user_byte (verified/src/certified.rs:103)
+  theorem: Generated.admit_veil_url_user_byte_unhackable (SafeUnhackable; axioms: propext, Classical.choice, Quot.sound)
+  ensures: 2
+  theorem: Generated.admit_veil_url_user_byte_typed (axioms: propext, Quot.sound)
+  theorem: Generated.admit_veil_url_user_byte_noninterfering (axioms: propext, Classical.choice, Quot.sound)
+  noninterference: claimed for confidentiality and integrity
+
+admit_veil_auth_lead_byte (verified/src/certified.rs:116)
+  theorem: Generated.admit_veil_auth_lead_byte_unhackable (SafeUnhackable; axioms: propext, Classical.choice, Quot.sound)
+  ensures: 2
+  theorem: Generated.admit_veil_auth_lead_byte_typed (axioms: propext, Quot.sound)
+  theorem: Generated.admit_veil_auth_lead_byte_noninterfering (axioms: propext, Classical.choice, Quot.sound)
+  noninterference: claimed for confidentiality and integrity
+
+admit_veil_wasm_output (verified/src/certified.rs:130)
+  theorem: Generated.admit_veil_wasm_output_unhackable (SafeUnhackable; axioms: propext, Quot.sound)
+  ensures: 2
+  theorem: Generated.admit_veil_wasm_output_typed (axioms: propext, Quot.sound)
+  theorem: Generated.admit_veil_wasm_output_noninterfering (axioms: propext, Classical.choice, Quot.sound)
+  noninterference: claimed for confidentiality and integrity
+
+Trusted computing base:
+- the Lean 4 kernel (leanprover/lean4:v4.35.0)
+- LeanRust kernel modules (Label, Lang, Semantics, Typing, Soundness, Hoare; blake3:a43e174c84a900ff2bd78eb830b695b2ea902c17c77178598b92db2a0042a900)
+- this extractor's model of leanrust-core-3 (target/leanrust/Prove.lean is that model)
+- the requires and ensures clauses, which define what unhackable means for each function
+- trusted inputs, assumed chosen by the program rather than by the attacker
+
+Not covered:
+- code outside leanrust-core-3
+- the Rust compiler, the operating system, and the hardware (hardware/codegen timing outside source-level #[constant_time] trace model)
+- a spec that allows the behavior you meant to forbid
