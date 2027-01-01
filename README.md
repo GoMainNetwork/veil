@@ -10,7 +10,7 @@ Built and open-sourced by [GoMain EV, Inc.](https://gomain.com/) — try the liv
 
 [Heart (`Heart by Hottub`)](https://heart.hottub.tech/) pairs capability-typed systems programming (`caps: []`, `needs`/`provide`, offline deterministic `--engine vm` testing, and `pkg/verify`) with **Lean 4.35.0 formal verification (`heart prove`)** and **sealed, zero-SIMD WebAssembly sandboxing (`heart build-wasm` + `heart seal-wasm`)**.
 
-In most languages, "this redactor does no I/O, reads no clock, and validates SSA/Luhn/policy bounds safely" is a convention you have to audit by hand. In Heart:
+In most languages, "this redactor does no I/O, reads no clock, and validates SSN, span and policy bounds safely" is a convention you have to audit by hand. In Heart:
 
 1. **Compile-time capability purity (`caps: []`, no `ffi`):** [`package.blood`](package.blood) declares `caps: []` and no `ffi`, verified by `heart inspect` (`"deckScopes": ["deck.scope.pure"]`, `"declaredNeeds": []`, `"manifestAllowFfi": false`). The compiler refuses file, network, environment, stdio, system-clock (`std.sys.Clock`), and `std.Unsafe` access in the core (and `veil` uses neither `std.perf.now_ns()` nor `dbg`).
 2. **Mechanical Lean 4.35.0 proofs (`heart prove`):** Eight core validation, bounds, policy, and idempotence kernels in [`src/certified_kernels.blood`](src/certified_kernels.blood) are marked `/// @certified` + `/// @ensures(...)`, auto-extracted by `heart prove` into [`verified/src/certified.rs`](verified/src/certified.rs), and mechanically proved in **Lean 4.35.0** via `hm-leanrust prove` (`24` theorems, `0 sorry`, standard Lean axioms only):
@@ -36,7 +36,7 @@ Capability boundaries are enforced at the package level:
 | Kernel | `@ensures` | What Lean 4.35.0 proves (`0 sorry`) |
 |---|---|---|
 | `admit_veil_ssn_parts` | 3 | Rejects SSA-invalid `000`, `666`, `900+`, `00` group, `0000` serial, and out-of-range parts |
-| `admit_veil_card_prefix` | 3 | Fail-closed IIN + digit-length (`13..=19`) gate for Visa, Mastercard, Amex, Discover, JCB, Diners |
+| `admit_veil_card_prefix` | 3 | Rejects any length outside `13..=19`; accepts 16-digit Visa and 15-digit Amex. The code also matches Mastercard, Discover, JCB and Diners prefixes, and the Luhn checksum runs separately; neither is part of this contract |
 | `admit_veil_span_bounds` | 2 | Half-open byte span invariant `lo < hi <= input_len` |
 | `veil_spans_overlap` | 2 | Exact symmetry and disjointness of half-open byte intervals |
 | `admit_veil_policy` | 4 | Fail-closed category and confidence enforcement (never admits disabled categories or low confidence) |

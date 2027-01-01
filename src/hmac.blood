@@ -1,6 +1,6 @@
 namespace veil
 
-// Pure-Blood FIPS 180-4 SHA-256 and RFC 2104 / RFC 4231 HMAC-SHA256.
+// Pure-Heart FIPS 180-4 SHA-256 and RFC 2104 / RFC 4231 HMAC-SHA256.
 // Zero capabilities (`caps: []`), zero FFI, zero `std.Unsafe`.
 
 priv const SHA256_K: [u32; 64] = [

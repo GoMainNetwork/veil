@@ -1,6 +1,6 @@
 namespace veil.mcp
 
-// Provably-pure (`caps: []`) secret and PII scrubbing for Blood's first-party `pkg/mcp` types.
+// Provably-pure (`caps: []`) secret and PII scrubbing for the first-party `pkg/mcp` types.
 // Scrubs tool results, structured JSON content, embedded resources, resource links, prompt
 // messages, and JSON-RPC tool arguments before they cross an LLM or network boundary.
 
