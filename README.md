@@ -13,7 +13,7 @@ Built and open-sourced by [GoMain EV, Inc.](https://gomain.com/) — try the liv
 In most languages, "this redactor does no I/O, reads no clock, and validates SSN, span and policy bounds safely" is a convention you have to audit by hand. In Heart:
 
 1. **Compile-time capability purity (`caps: []`, no `ffi`):** [`package.blood`](package.blood) declares `caps: []` and no `ffi`, verified by `heart inspect` (`"deckScopes": ["deck.scope.pure"]`, `"declaredNeeds": []`, `"manifestAllowFfi": false`). The compiler refuses file, network, environment, stdio, system-clock (`std.sys.Clock`), and `std.Unsafe` access in the core (and `veil` uses neither `std.perf.now_ns()` nor `dbg`).
-2. **Mechanical Lean 4.35.0 proofs (`heart prove`):** Eight core validation, bounds, policy, and idempotence kernels in [`src/certified_kernels.blood`](src/certified_kernels.blood) are marked `/// @certified` + `/// @ensures(...)`, auto-extracted by `heart prove` into [`verified/src/certified.rs`](verified/src/certified.rs), and mechanically proved in **Lean 4.35.0** via `hm-leanrust prove` (`24` theorems, `0 sorry`, standard Lean axioms only):
+2. **Mechanical Lean 4.35.0 proofs (`heart prove`):** Eight core validation, bounds, policy, and idempotence kernels in [`src/certified_kernels.blood`](src/certified_kernels.blood) are marked `/// @certified` + `/// @ensures(...)`, auto-extracted by `heart prove` into [`verified/src/certified.rs`](verified/src/certified.rs), and mechanically proved in **Lean 4.35.0** via `hm-leanrust prove` (`16` theorems, `0 sorry`, standard Lean axioms only). Each kernel meets its contract for every input and can't overflow. `Prove.lean` also holds 8 non-interference theorems, which say nothing here because no input is secret:
    - Certificate fingerprint: `blake3:303e5733ec37e61e53bec17f41eecfa0fb877fe469750ed7af146a26290390f7` ([`verified/certificate.json`](verified/certificate.json), [`verified/CERTIFICATE.txt`](verified/CERTIFICATE.txt), [`verified/Prove.lean`](verified/Prove.lean)).
 3. **Heart-sealed WebAssembly (`heart build-wasm` + `heart seal-wasm`):** Compiles with `BLOOD_CPU=-mno-simd128` and `--wasm-stack-size 65536`, then seals fail-closed to **`<= 64` memory pages (4 MiB ceiling)** (`2` initial pages / 128 KiB, `0` host imports, **51 KB Brotli / 68 KB gzipped / 172 KB raw**).
 
@@ -72,6 +72,8 @@ All detectors are pure linear-time byte scanners — **no regex engine, no backt
 1. **`.Redact`** — replaces matches with `[AWS_ACCESS_KEY]`, `[EMAIL]`, `[PAYMENT_CARD]`, etc.
 2. **`.Number`** — replaces with `[EMAIL_1]`, `[EMAIL_2]`, assigning the same number whenever the same entity recurs within a document or JSON payload.
 3. **`.Pseudonymize { key }`** — replaces with `[EMAIL:89d91f46b071]` using domain-separated pure-Heart **RFC 4231 HMAC-SHA256** (`HMAC-SHA256(key, "veil:v1:" || label || "\0" || raw)`), truncated to 48 bits lowercase hex so anonymized records stay joinable across systems without revealing the underlying value.
+
+The SHA-256 and HMAC-SHA256 are `veil`'s own Heart code. They pass the FIPS 180-4 and RFC 4231 test vectors but haven't been independently audited. Use them for these pseudonyms, not for passwords, sign-in, signatures or tokens.
 
 ## Quickstart
 

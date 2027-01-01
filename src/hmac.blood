@@ -83,6 +83,8 @@ priv fn sha256_compress(mut state: [u32; 8], block: [u8]) {
 }
 
 /// Computes the FIPS 180-4 SHA-256 digest of `data`.
+/// For veil's pseudonym tags only. It hasn't been independently audited, so don't use it for passwords,
+/// sign-in, signatures or tokens.
 @overflow(wrap)
 pub fn sha256(data: [u8]) -> [u8; 32] {
     let state: [u32; 8] = [
@@ -132,7 +134,9 @@ pub fn sha256(data: [u8]) -> [u8; 32] {
     out
 }
 
-/// Computes the RFC 2104 / RFC 4231 HMAC-SHA256 authentication tag.
+/// Computes the RFC 2104 / RFC 4231 HMAC-SHA256 tag of `msg` under `key`.
+/// For veil's pseudonym tags only. It hasn't been independently audited, so don't use it for passwords,
+/// sign-in, signatures or tokens.
 pub fn hmac_sha256(key: [u8], msg: [u8]) -> [u8; 32] {
     let kblock: [u8; 64] = [0u8; 64]
     if key.len() > 64u64 {
